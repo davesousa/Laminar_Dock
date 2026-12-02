@@ -5,9 +5,10 @@
 //! cover most of the world; North American zones are named by region ("Eastern Time (US &
 //! Canada)"), so [`ALIASES`] adds common cities there and elsewhere.
 
-use std::sync::OnceLock;
+use std::{collections::HashMap, sync::OnceLock};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::SYSTEMTIME;
+use windows::Win32::System::Time::{EnumDynamicTimeZoneInformation, SystemTimeToTzSpecificLocalTimeEx, DYNAMIC_TIME_ZONE_INFORMATION};
 
 /// Extra city → Windows time-zone key.
 const ALIASES: &[(&str, &str)] = &[
@@ -111,6 +112,28 @@ pub fn places(display: &str) -> Vec<String> {
 pub fn zones() -> &'static [(String, String)] {
     static Z: OnceLock<Vec<(String, String)>> = OnceLock::new();
     Z.get_or_init(read_zones)
+}
+
+/// Load the Windows time-zone catalog and conversion rules off the UI thread.
+pub fn warm() {
+    let _ = zones();
+    let _ = zone_rules();
+}
+
+fn zone_rules() -> &'static HashMap<String, DYNAMIC_TIME_ZONE_INFORMATION> {
+    static RULES: OnceLock<HashMap<String, DYNAMIC_TIME_ZONE_INFORMATION>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        let mut rules = HashMap::new();
+        for i in 0.. {
+            let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
+            if unsafe { EnumDynamicTimeZoneInformation(i, &mut zone) } != 0 {
+                break;
+            }
+            let key = zone.TimeZoneKeyName.split(|&c| c == 0).next().unwrap_or_default();
+            rules.insert(String::from_utf16_lossy(key).to_ascii_lowercase(), zone);
+        }
+        rules
+    })
 }
 
 fn read_zones() -> Vec<(String, String)> {
@@ -231,23 +254,12 @@ fn title_case(s: &str) -> String {
 
 /// The current time in a Windows time zone.
 pub fn now_in(key: &str) -> Option<SYSTEMTIME> {
-    use windows::Win32::System::Time::*;
+    let zone = zone_rules().get(&key.to_ascii_lowercase())?;
     unsafe {
-        let mut i = 0u32;
-        loop {
-            let mut z = DYNAMIC_TIME_ZONE_INFORMATION::default();
-            if EnumDynamicTimeZoneInformation(i, &mut z) != 0 {
-                return None;
-            }
-            let n = z.TimeZoneKeyName.iter().position(|&c| c == 0).unwrap_or(z.TimeZoneKeyName.len());
-            if String::from_utf16_lossy(&z.TimeZoneKeyName[..n]).eq_ignore_ascii_case(key) {
-                let utc = windows::Win32::System::SystemInformation::GetSystemTime();
-                let mut local = SYSTEMTIME::default();
-                SystemTimeToTzSpecificLocalTimeEx(Some(&z), &utc, &mut local).ok()?;
-                return Some(local);
-            }
-            i += 1;
-        }
+        let utc = windows::Win32::System::SystemInformation::GetSystemTime();
+        let mut local = SYSTEMTIME::default();
+        SystemTimeToTzSpecificLocalTimeEx(Some(zone), &utc, &mut local).ok()?;
+        Some(local)
     }
 }
 

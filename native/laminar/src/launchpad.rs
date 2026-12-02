@@ -100,6 +100,8 @@ pub enum Act {
     GalleryItem(&'static str),
     /// Open the widget gallery.
     AddWidgets,
+    /// Switch the visible widgets column in a compact Launchpad.
+    WidgetColumn(usize),
     GalleryCat(usize),
     CloseGallery,
     /// Add a widget to Launchpad (false) or the dock (true).
@@ -273,6 +275,8 @@ pub fn cfg_set(c: &mut Config, key: &str, v: f32) {
 }
 
 /// Windows Settings pages offered in search.
+const WALLPAPER_SETTINGS: (&str, &str) = ("Background (wallpaper)", "ms-settings:personalization-background");
+
 const WIN_SETTINGS: &[(&str, &str)] = &[
     ("Bluetooth & devices", "ms-settings:bluetooth"),
     ("Display", "ms-settings:display"),
@@ -284,7 +288,7 @@ const WIN_SETTINGS: &[(&str, &str)] = &[
     ("Default apps", "ms-settings:defaultapps"),
     ("Power & sleep", "ms-settings:powersleep"),
     ("Personalization", "ms-settings:personalization"),
-    ("Background (wallpaper)", "ms-settings:personalization-background"),
+    WALLPAPER_SETTINGS,
     ("Colors & dark mode", "ms-settings:colors"),
     ("Notifications", "ms-settings:notifications"),
     ("Accounts", "ms-settings:yourinfo"),
@@ -351,6 +355,34 @@ enum PanelId {
     Right,
 }
 
+const PANEL_MARGIN: f32 = 24.0;
+const PANEL_GAP: f32 = 18.0;
+
+fn panel_widths(width: f32, scale: f32) -> (Option<f32>, f32, f32) {
+    let available = width - (2.0 * PANEL_MARGIN + PANEL_GAP) * scale;
+    let (left, right) = (300.0 * scale, 344.0 * scale);
+    let wide_center = available - left - right - PANEL_GAP * scale;
+    if wide_center > 560.0 * scale {
+        (Some(left), wide_center, right)
+    } else {
+        let right = right.min((available * 0.43).round());
+        (None, available - right, right)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn launchpad_panes_fit_at_compact_and_wide_widths() {
+    for (width, scale, expected_wide) in [(640.0, 1.0, false), (1280.0, 1.0, false), (1920.0, 2.0, false), (1600.0, 1.0, true)] {
+        let (left, center, right) = panel_widths(width, scale);
+        let gap_count = if left.is_some() { 2.0 } else { 1.0 };
+        let used = left.unwrap_or_default() + center + right + (2.0 * PANEL_MARGIN + gap_count * PANEL_GAP) * scale;
+        assert_eq!(left.is_some(), expected_wide);
+        assert_eq!(used, width);
+        assert!(center > right && right > 0.0);
+    }
+}
+
 pub struct Launchpad {
     pub popup: Popup,
     pub open: bool,
@@ -387,6 +419,8 @@ pub struct Launchpad {
     pub form: Option<Form>,
     /// The two widget columns (left, right).
     cols: [Column; 2],
+    /// The column shown in the compact side panel.
+    widget_column: usize,
     /// A widget being dragged (from a column or the gallery).
     wdrag: Option<WDrag>,
     /// The card under the pointer (its grip shows) and a pressed card.
@@ -432,6 +466,7 @@ impl Launchpad {
             gallery: None,
             form: None,
             cols: [Column::default(), Column::default()],
+            widget_column: 0,
             wdrag: None,
             hover_card: None,
             pressed_card: None,
@@ -442,6 +477,17 @@ impl Launchpad {
 
     pub fn hwnd(&self) -> HWND {
         self.popup.hwnd
+    }
+
+    pub fn compact_widget_columns(&self) -> bool {
+        self.panel(PanelId::Left).is_none()
+    }
+
+    pub fn select_widget_column(&mut self, column: usize) {
+        if self.compact_widget_columns() && column < self.cols.len() {
+            self.widget_column = column;
+            self.wifi_open = false;
+        }
     }
 
     // ------------------------------------------------------------ open / close / layout
@@ -460,7 +506,7 @@ impl Launchpad {
         self.settings = None;
         self.gallery = None;
         self.wdrag = None;
-        self.cols.iter_mut().for_each(|c| c.scroll = 0.0);
+        self.cols = [Column::default(), Column::default()];
         let root = &self.popup.root;
         root.Children()?.RemoveAll()?;
         self.panels.clear();
@@ -477,17 +523,15 @@ impl Launchpad {
         self.backdrop = Some(bd);
 
         // Panel geometry.
-        let m0 = 24.0 * s;
-        let gap = 18.0 * s;
+        let m0 = PANEL_MARGIN * s;
+        let gap = PANEL_GAP * s;
         let top = m0;
         let ph = h - top - bottom_reserve - 16.0 * s;
-        let (lw, rw) = (300.0 * s, 344.0 * s);
-        let show_left = w - 2.0 * m0 - lw - rw - 2.0 * gap > 560.0 * s;
-        let cw = if show_left { w - 2.0 * m0 - lw - rw - 2.0 * gap } else { w - 2.0 * m0 - rw - gap };
+        let (left, cw, rw) = panel_widths(w, s);
         let mut x = m0;
         let tint = theme::surface(0.52);
         let mut order = Vec::new();
-        if show_left {
+        if let Some(lw) = left {
             order.push((PanelId::Left, x, lw));
             x += lw + gap;
         }
@@ -617,7 +661,7 @@ impl Launchpad {
 
     /// A hit in a widget column's scrolling list (content coordinates).
     fn hit_col(&mut self, ci: usize, r: (f32, f32, f32, f32), act: Act, radius: f32, highlight: bool) {
-        let id = if ci == 0 { PanelId::Left } else { PanelId::Right };
+        let id = self.widget_panel(ci);
         self.hits.push((id, Hit { r, act, radius, highlight, scroll: false, col: Some(ci) }));
     }
 
@@ -691,7 +735,7 @@ impl Launchpad {
         self.scroll_view = (ox, oy + top, pw, view_h);
         let mut y = 4.0 * s;
 
-        if self.query.is_empty() {
+        if self.query.trim().is_empty() {
             y = self.render_home(c, gfx, d, &inner, ox, oy + top, pw, y)?;
         } else {
             y = self.render_results(c, gfx, d, &inner, ox, oy + top, pw, y)?;
@@ -973,13 +1017,22 @@ impl Launchpad {
     // ------------------------------------------------------------ right: control center
 
     fn render_right(&mut self, c: &Compositor, gfx: &Gfx, d: &Data) -> Result<()> {
+        if self.dragging() {
+            return Ok(());
+        }
         let Some((content, pw, ph, ox, oy)) = self.panel(PanelId::Right).map(|(p, (x, y))| (p.content.clone(), p.w, p.h, x, y)) else { return Ok(()) };
-        self.clear_hits(PanelId::Right);
-        content.Children()?.RemoveAll()?;
+        let compact = self.compact_widget_columns();
+        let column = if compact { self.widget_column } else { 1 };
+        if compact {
+            self.hide_widget_column(1 - column);
+        }
         if self.wifi_open {
+            self.hide_widget_column(column);
+            self.clear_hits(PanelId::Right);
+            content.Children()?.RemoveAll()?;
             return self.render_wifi(c, gfx, d, &content, pw, ph, ox, oy);
         }
-        self.render_column(1, c, gfx, d)
+        self.render_column(column, c, gfx, d)
     }
 
     /// The right panel's Wi-Fi view: on/off switch and the visible networks.
@@ -1157,6 +1210,18 @@ impl Launchpad {
         }
     }
 
+    pub fn test_targets(&self) -> impl Iterator<Item = (&Act, i32, i32)> {
+        self.hits.iter().filter_map(|(_, hit)| {
+            if !matches!(hit.act, Act::AddWidgets | Act::WidgetColumn(_) | Act::GalleryCat(_) | Act::AddWidget(_, _) | Act::OpenSettings | Act::Power) {
+                return None;
+            }
+            let (l, top, w, h) = hit.r;
+            let x = (l + w / 2.0).round();
+            let y = (top + h / 2.0 - if hit.scroll { self.scroll_y } else { 0.0 }).round();
+            (self.act_at(x, y).as_ref() == Some(&hit.act)).then_some((&hit.act, x as i32, y as i32))
+        })
+    }
+
     /// Slider value for a pointer x over the given control (window px), or None.
     pub fn slider_value(&self, act: &Act, x: f32) -> Option<f32> {
         let h = self.hits.iter().find(|(_, h)| &h.act == act)?.1.clone();
@@ -1193,11 +1258,14 @@ impl Launchpad {
 
     /// The result row's action (Enter in search).
     pub fn selected_act(&self) -> Option<Act> {
-        self.hits
-            .iter()
-            .filter(|(id, h)| *id == PanelId::Center && h.scroll && h.highlight)
-            .map(|(_, h)| h.act.clone())
-            .nth(self.sel)
+        if !self.search_visible() {
+            return None;
+        }
+        self.results.get(self.sel).map(|result| result.act.clone())
+    }
+
+    fn search_visible(&self) -> bool {
+        self.form.is_none() && self.gallery.is_none() && self.settings.is_none() && !self.query.trim().is_empty()
     }
 
     pub fn key_char(&mut self, ch: char) -> bool {
@@ -1228,10 +1296,13 @@ impl Launchpad {
             self.armed = None;
             return true;
         }
-        if vk == VK_DOWN.0 && self.results_len > 0 {
-            self.sel = (self.sel + 1).min(self.results_len - 1);
-        } else if vk == VK_UP.0 {
-            self.sel = self.sel.saturating_sub(1);
+        if self.search_visible() && self.results_len > 0 && (vk == VK_DOWN.0 || vk == VK_UP.0) {
+            self.sel = if vk == VK_DOWN.0 { (self.sel + 1).min(self.results_len - 1) } else { self.sel.saturating_sub(1) };
+            if let Some((_, hit)) = self.hits.iter().filter(|(id, hit)| *id == PanelId::Center && hit.scroll && hit.highlight).nth(self.sel) {
+                let top = hit.r.1 - self.scroll_view.1;
+                let bottom = top + hit.r.3;
+                self.scroll_y = self.scroll_y.max(bottom - self.scroll_view.3).min(top);
+            }
         }
         false
     }

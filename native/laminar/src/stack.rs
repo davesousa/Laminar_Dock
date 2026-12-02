@@ -5,10 +5,16 @@
 //! - Click the title (or choose **Rename Stack…** on the dock) to rename it inline:
 //!   type, Enter saves, Esc cancels, clicking elsewhere saves.
 
+use std::cell::Cell as ThreadCell;
+
 use windows::core::{Interface, Result};
 use windows::UI::Composition::*;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, HHOOK, MSLLHOOKSTRUCT,
+    WH_MOUSE_LL, WM_APP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_XBUTTONDOWN,
+};
 
 use crate::gfx::{Gfx, TextStyle};
 use crate::ui::{self, hs, ms, rgba, theme, v2, v3, Popup};
@@ -51,6 +57,42 @@ struct Grid {
 }
 
 const MAX_NAME: usize = 40;
+pub const WM_STACK_MOUSE_DOWN: u32 = WM_APP + 8;
+
+thread_local! {
+    static CLICK_TARGET: ThreadCell<HWND> = const { ThreadCell::new(HWND(std::ptr::null_mut())) };
+}
+
+struct ClickHook(HHOOK);
+
+impl ClickHook {
+    fn install(target: HWND) -> Result<Self> {
+        let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(stack_mouse_hook), None, 0)? };
+        CLICK_TARGET.set(target);
+        Ok(Self(hook))
+    }
+}
+
+impl Drop for ClickHook {
+    fn drop(&mut self) {
+        CLICK_TARGET.set(HWND::default());
+        unsafe { let _ = UnhookWindowsHookEx(self.0); }
+    }
+}
+
+unsafe extern "system" fn stack_mouse_hook(code: i32, button: WPARAM, data: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && matches!(button.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
+        // Outside clicks can land on windows that never take focus. Tell the dock about
+        // the press without intercepting it or doing UI work in the hook.
+        let p = (*(data.0 as *const MSLLHOOKSTRUCT)).pt;
+        let xy = (p.x as u16 as u32) | ((p.y as u16 as u32) << 16);
+        let target = CLICK_TARGET.get();
+        if !target.0.is_null() {
+            let _ = PostMessageW(Some(target), WM_STACK_MOUSE_DOWN, button, LPARAM(xy as isize));
+        }
+    }
+    CallNextHookEx(None, code, button, data)
+}
 
 pub struct StackView {
     pub popup: Popup,
@@ -60,6 +102,7 @@ pub struct StackView {
     pub open: bool,
     /// Index into cfg.pins of the stack shown.
     pub pin: usize,
+    click_hook: Option<ClickHook>,
     /// Panel margin (shadow room) inside the window; pointer coordinates minus this are
     /// panel-content coordinates.
     margin: f32,
@@ -96,6 +139,7 @@ impl StackView {
             hover: None,
             open: false,
             pin: usize::MAX,
+            click_hook: None,
             margin: 0.0,
             panel_size: (0.0, 0.0),
             scale: 1.0,
@@ -114,6 +158,13 @@ impl StackView {
 
     pub fn hwnd(&self) -> HWND {
         self.popup.hwnd
+    }
+
+    pub fn watch_outside_clicks(&mut self) -> Result<()> {
+        if self.click_hook.is_none() {
+            self.click_hook = Some(ClickHook::install(self.hwnd())?);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -224,6 +275,7 @@ impl StackView {
     pub fn hide(&mut self) {
         if self.open {
             self.open = false;
+            self.click_hook = None;
             self.press = None;
             self.drag = None;
             self.edit = None;
@@ -245,6 +297,11 @@ impl StackView {
             let (cx, cy) = self.slot_pos(k);
             x >= cx && x < cx + self.grid.cw && y >= cy && y < cy + self.grid.ch
         })
+    }
+
+    pub fn app_at(&self, x: f32, y: f32) -> Option<&str> {
+        let (x, y) = self.to_content(x, y);
+        self.cell_at(x, y).map(|i| self.cells[i].id.as_str())
     }
 
     /// Nearest grid position to a content-coordinate point (for dropping).

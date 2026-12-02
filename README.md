@@ -135,14 +135,14 @@ Laminar follows Windows' light/dark mode as it changes. Icon size, magnification
 
 1. Download **[LaminarDock-win-Setup.exe](https://github.com/davesousa/Laminar_Dock/releases/latest/download/LaminarDock-win-Setup.exe)** (about 12 MB).
 2. Run it. It installs for your user only (no admin needed), starts Laminar, and hides the Windows taskbar.
-3. Press the **Windows key** to open Launchpad, or right-click the dock for settings.
+3. Press the **Windows key** to open Launchpad. Right-click the Start button or an empty part of the dock for **Dock Settings**.
 
 Updates install themselves: Laminar checks GitHub once a day (or only at startup, or weekly; choose in Settings → About, or turn automatic checks off), downloads quietly, and shows a small green tile in the dock. Nothing installs until you click **Restart and Update**.
 
 > [!NOTE]
 > **"Windows protected your PC"?** The installer isn't code-signed yet, so SmartScreen warns about it. Click **More info → Run anyway**. One antivirus product (Avira) has flagged an earlier version as a false positive. The full source is here and every release is built by [GitHub Actions](.github/workflows/release.yml) from this repository, so you can check exactly what you're running.
 
-**To remove it:** right-click the dock → **Quit Laminar** (the Windows taskbar comes straight back), or uninstall from **Settings → Apps**. Explorer is never replaced or modified, only its taskbar is hidden. If Laminar ever crashes, a tiny watchdog process brings the taskbar back.
+To stop Laminar, right-click the Start button or an empty part of the dock and choose **Quit Laminar**. The Windows taskbar comes back. To uninstall, use **Settings → Apps**. If Laminar crashes, a small watchdog process restores the taskbar.
 
 ## 🐞 Beta: what we know and what we need
 

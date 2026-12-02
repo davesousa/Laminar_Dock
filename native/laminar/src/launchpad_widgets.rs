@@ -106,15 +106,14 @@ pub const LOCAL_FORMS: &[LocalForm] = &[
     ("revenue-goal", "Revenue goal", "The 30-day revenue goal the Revenue Goal widget measures against (in dollars).", &[laminar_sys::feed::Field { key: "goal", label: "Goal", placeholder: "10000", secret: false, required: false }]),
 ];
 
-fn col_panel(ci: usize) -> PanelId {
-    if ci == 0 {
-        PanelId::Left
-    } else {
-        PanelId::Right
-    }
-}
-
 impl Launchpad {
+    pub(super) fn widget_panel(&self, ci: usize) -> PanelId {
+        if ci == 0 && !self.compact_widget_columns() {
+            PanelId::Left
+        } else {
+            PanelId::Right
+        }
+    }
     fn wctx<'a>(&self, d: &'a Data<'a>, sample: bool) -> widgets::Ctx<'a> {
         widgets::Ctx {
             hub: d.hub,
@@ -217,7 +216,18 @@ impl Launchpad {
     }
 
     pub(super) fn render_widget_column(&mut self, c: &Compositor, gfx: &Gfx, d: &Data) -> Result<()> {
+        if self.compact_widget_columns() {
+            return Ok(());
+        }
         self.render_column(0, c, gfx, d)
+    }
+
+    pub(super) fn hide_widget_column(&mut self, ci: usize) {
+        let scroll = self.cols[ci].scroll;
+        self.cols[ci] = Column { scroll, ..Default::default() };
+        if self.hover_card.is_some_and(|(column, _)| column == ci) {
+            self.hover_card = None;
+        }
     }
 
     /// Lay out and paint column `ci`. Skipped mid-drag so cards stay where the drag put them.
@@ -225,7 +235,8 @@ impl Launchpad {
         if self.wdrag.is_some() {
             return Ok(());
         }
-        let pid = col_panel(ci);
+        let compact = self.compact_widget_columns();
+        let pid = self.widget_panel(ci);
         let Some((content, pw, ph, ox, oy)) = self.panel(pid).map(|(p, (x, y))| (p.content.clone(), p.w, p.h, x, y)) else { return Ok(()) };
         self.clear_hits(pid);
         content.Children()?.RemoveAll()?;
@@ -237,15 +248,31 @@ impl Launchpad {
         let cw = pw - 2.0 * pad;
 
         let mut top = pad;
+        if compact {
+            let gap = 6.0 * s;
+            let tab_w = (cw - gap) / 2.0;
+            let tab_h = 30.0 * s;
+            for (tab, name) in ["Widgets", "Controls"].into_iter().enumerate() {
+                let x = pad + tab as f32 * (tab_w + gap);
+                let active = ci == tab;
+                Self::rect(c, &content, x, top, tab_w, tab_h, 8.0 * s, if active { theme::ink(0.22) } else { theme::ink(0.08) })?;
+                Self::txt(c, gfx, &content, name, TextStyle { px: 13.0 * s, weight: if active { 600 } else { 400 }, center: true, max_w: Some(tab_w), ..Default::default() }, x, top + 5.0 * s)?;
+                if !active {
+                    self.hit(pid, (ox + x, oy + top, tab_w, tab_h), Act::WidgetColumn(tab), 8.0 * s, true, false);
+                }
+            }
+            top += tab_h + 12.0 * s;
+        }
         if ci == 0 {
-            // Header: title and "Add" button.
-            Self::txt(c, gfx, &content, "Widgets", TextStyle { px: 13.0 * s, weight: 600, color: theme::text_2(), ..Default::default() }, pad + 4.0 * s, pad + 4.0 * s)?;
-            let (bw, bh) = (64.0 * s, 26.0 * s);
+            if !compact {
+                Self::txt(c, gfx, &content, "Widgets", TextStyle { px: 13.0 * s, weight: 600, color: theme::text_2(), ..Default::default() }, pad + 4.0 * s, top + 4.0 * s)?;
+            }
+            let (bw, bh) = (if compact { cw } else { 64.0 * s }, 26.0 * s);
             let bx = pw - pad - bw;
-            Self::rect(c, &content, bx, pad, bw, bh, bh / 2.0, theme::ink(0.10))?;
-            Self::txt(c, gfx, &content, "+  Add", TextStyle { px: 12.0 * s, weight: 600, center: true, max_w: Some(bw), ..Default::default() }, bx, pad + 4.5 * s)?;
-            self.hit(pid, (ox + bx, oy + pad, bw, bh), Act::AddWidgets, bh / 2.0, true, false);
-            top = pad + bh + 12.0 * s;
+            Self::rect(c, &content, bx, top, bw, bh, bh / 2.0, theme::ink(0.10))?;
+            Self::txt(c, gfx, &content, if compact { "+ Add widget" } else { "+ Add" }, TextStyle { px: 12.0 * s, weight: 600, center: true, max_w: Some(bw), ..Default::default() }, bx, top + 4.5 * s)?;
+            self.hit(pid, (ox + bx, oy + top, bw, bh), Act::AddWidgets, bh / 2.0, true, false);
+            top += bh + 12.0 * s;
         }
 
         let view_h = ph - top - 8.0 * s;
@@ -572,16 +599,17 @@ impl Launchpad {
     pub(super) fn render_gallery(&mut self, c: &Compositor, gfx: &Gfx, d: &Data, content: &ContainerVisual, (ox, oy): (f32, f32), pw: f32, ph: f32, cat_i: usize) -> Result<()> {
         let s = self.scale;
         let pad = 26.0 * s;
-        let (tw0, _) = Self::txt(c, gfx, content, "Add Widgets", TextStyle { px: 22.0 * s, weight: 600, display: true, ..Default::default() }, pad, 22.0 * s)?;
-        Self::txt(c, gfx, content, "Drag a widget into either column or onto the dock, or use the buttons.", TextStyle { px: 12.0 * s, color: theme::text_3(), ..Default::default() }, pad + tw0 + 16.0 * s, 31.0 * s)?;
+        Self::txt(c, gfx, content, "Add Widgets", TextStyle { px: 22.0 * s, weight: 600, display: true, ..Default::default() }, pad, 22.0 * s)?;
         let (dw, dh) = Self::txt(c, gfx, content, "Done", TextStyle { px: 13.0 * s, weight: 600, color: LINK, ..Default::default() }, 0.0, -1000.0)?;
         let dx = pw - pad - dw - 8.0 * s;
         Self::txt(c, gfx, content, "Done", TextStyle { px: 13.0 * s, weight: 600, color: LINK, ..Default::default() }, dx, 30.0 * s)?;
         self.hit(PanelId::Center, (ox + dx - 10.0 * s, oy + 24.0 * s, dw + 20.0 * s, dh + 12.0 * s), Act::CloseGallery, 8.0 * s, true, false);
 
+        let (_, hint_h) = Self::txt(c, gfx, content, "Use the buttons or drag a widget into the dock or a visible column.", TextStyle { px: 12.0 * s, color: theme::text_3(), max_w: Some(pw - 2.0 * pad), wrap: true, ..Default::default() }, pad, 58.0 * s)?;
+
         // Category chips (wrapping).
         let mut x = pad;
-        let mut y = 70.0 * s;
+        let mut y = 70.0 * s + hint_h;
         let chip_h = 30.0 * s;
         for (k, (_, name, _)) in CATS.iter().enumerate() {
             let st = TextStyle { px: 12.5 * s, weight: if k == cat_i { 600 } else { 500 }, color: if k == cat_i { theme::WHITE } else { theme::text() }, ..Default::default() };
@@ -614,7 +642,7 @@ impl Launchpad {
         host.Children()?.InsertAtTop(&inner)?;
         self.scroll_view = (ox, oy + top, pw, view_h);
 
-        let cell_w = (268.0 * s).round();
+        let cell_w = (268.0 * s).min(pw - 2.0 * pad).round();
         let col_gap = 22.0 * s;
         let cols = (((pw - 2.0 * pad + col_gap) / (cell_w + col_gap)).floor() as usize).max(1);
         let grid_x = (pw - (cols as f32 * cell_w + (cols - 1) as f32 * col_gap)) / 2.0;
@@ -632,7 +660,11 @@ impl Launchpad {
                 let (card, _) = self.make_card(c, gfx, d, def, def.size, w, h, true)?;
                 card.vis.SetOffset(v3(px, gy, 0.0))?;
                 inner.Children()?.InsertAtTop(&card.vis)?;
-                self.hit(PanelId::Center, (ox + px, oy + top + gy, w, h), Act::GalleryItem(def.id), 18.0 * s, false, true);
+                let pinned = cat::PINNED.iter().any(|(_, id)| *id == def.id);
+                let placed = in_use(def.id);
+                if !pinned || placed {
+                    self.hit(PanelId::Center, (ox + px, oy + top + gy, w, h), Act::GalleryItem(def.id), 18.0 * s, false, true);
+                }
                 let mut ty = gy + h + 10.0 * s;
                 Self::txt(c, gfx, &inner, def.name, TextStyle { px: 13.0 * s, weight: 600, max_w: Some(cell_w), ..Default::default() }, cx + 2.0 * s, ty)?;
                 ty += 20.0 * s;
@@ -641,23 +673,25 @@ impl Launchpad {
                 // Buttons: Launchpad, Dock, Connect.
                 let bh = 26.0 * s;
                 let mut bx = cx;
+                let mut by = ty;
                 let mut button = |me: &mut Self, label: &str, act: Act, on: bool| -> Result<()> {
                     let st = TextStyle { px: 11.5 * s, weight: 600, color: if on { theme::WHITE } else { theme::text() }, ..Default::default() };
                     let (tw, _) = Self::txt(c, gfx, &inner, label, st.clone(), 0.0, -1000.0)?;
-                    let w = tw + 22.0 * s;
-                    Self::rect(c, &inner, bx, ty, w, bh, bh / 2.0, if on { theme::accent() } else { theme::ink(0.12) })?;
-                    Self::txt(c, gfx, &inner, label, st, bx + 11.0 * s, ty + 4.5 * s)?;
-                    me.hit(PanelId::Center, (ox + bx, oy + top + ty, w, bh), act, bh / 2.0, true, true);
+                    let w = (tw + 22.0 * s).min(cell_w);
+                    if bx > cx && bx + w > cx + cell_w {
+                        bx = cx;
+                        by += bh + 6.0 * s;
+                    }
+                    Self::rect(c, &inner, bx, by, w, bh, bh / 2.0, if on { theme::accent() } else { theme::ink(0.12) })?;
+                    Self::txt(c, gfx, &inner, label, TextStyle { max_w: Some(w - 22.0 * s), ..st }, bx + 11.0 * s, by + 4.5 * s)?;
+                    me.hit(PanelId::Center, (ox + bx, oy + top + by, w, bh), act, bh / 2.0, true, true);
                     bx += w + 6.0 * s;
                     Ok(())
                 };
-                let pinned = cat::PINNED.iter().any(|(_, id)| *id == def.id);
-                if in_use(def.id) {
-                    if pinned {
-                        button(self, "✓ Always on", Act::Section(4), true)?;
-                    } else {
-                        button(self, "✓ Launchpad", Act::RemoveWidget(def.id), true)?;
-                    }
+                if pinned {
+                    button(self, if placed { "✓ Always on" } else { "Enable in Settings" }, Act::Section(4), placed)?;
+                } else if placed {
+                    button(self, "✓ Launchpad", Act::RemoveWidget(def.id), true)?;
                 } else {
                     button(self, "+ Launchpad", Act::AddWidget(def.id, false), false)?;
                 }
@@ -668,7 +702,7 @@ impl Launchpad {
                     let ok = d.hub.feed(conn).is_some() && d.hub.err(conn).is_none();
                     button(self, if ok { "Connected ✓" } else { "Connect…" }, Act::Connect(conn), false)?;
                 }
-                row_h = row_h.max(ty + bh - gy);
+                row_h = row_h.max(by + bh - gy);
             }
             gy += row_h + 26.0 * s;
         }

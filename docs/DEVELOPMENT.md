@@ -309,6 +309,38 @@ A user on X reported that Laminar "won't work on Win10". We have no Windows 10 m
 
 Checked (agent, this PC): every other function the exe imports exists on Windows 10 (import table read with a small script); the rebuilt exe imports only DLLs that ship with Windows; it runs (widget sheet rendered); release build with no warnings, `--locked` build passes, 97 tests pass. ⚠️ Not checked: running on Windows 10 itself, and how the glass looks there (Windows 10 handles the host backdrop differently, so it may look flat). We don't yet know which of the two problems the reporter hit.
 
+### Windows VM regression pass (2026-12-02, based on main at bcf3f33)
+
+| Check | Result |
+| --- | --- |
+| Stacks | The original build took two clicks to switch stacks. A single click now switches to another stack or closes the current one. A click elsewhere dismisses the popup and saves an inline rename. Eight desktop rounds covered left and right outside clicks, delivery to the destination window, toggling, switching, the shadow margin, rename persistence, drag reordering, and Escape. |
+| Search | `wallpaper` now opens Windows Background settings. Settings search skips entries that lack a query token, and the services worker loads time-zone conversion rules once. Six isolated runs of the live search test passed, with the slowest query between 9 and 53 ms per run on this VM. |
+| Dock and Launchpad | In light and dark mode, the dock opened Launchpad, the widget gallery, Settings, sample Wi-Fi, and the dock menu with two test widgets pinned. Both full widget sheets rendered. |
+| VM benchmark | The release build drew its first frame in 105 ms and used 0.156% of one core during the 10-second idle sample. The pointer sweep ran at 58 moves/s. |
+| Classic file drop | Dragged a temporary file with spaces in its name from Explorer onto a classic Win32 test app. The receiving program verified the exact path. |
+| System probe | The probe now runs and releases COM on its own thread. Three consecutive runs exited cleanly. The VM exposed no audio output endpoint or Wi-Fi adapter for live switching or joining. |
+| Rust checks | All 97 tests passed across the workspace and all targets. Doc tests and the locked release build completed. |
+
+Repeat the stack checks on an unlocked Windows desktop with `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-stacks.ps1 -Rounds 8`. The script uses the real pointer and isolated settings under `target/`.
+
+### End-to-end interaction audit on main (2026-12-02)
+
+The audit followed the actions a person takes from the dock and Launchpad, plus the Windows services that those actions depend on.
+
+| Area | Findings and changes |
+| --- | --- |
+| Dock and app windows | Start and empty shelf space own Dock Settings and Quit Laminar. App, stack, widget, Recycle Bin, and update menus stay scoped to what was clicked. App menus label pinning and unpinning explicitly. Shift+Click and middle-click now take the new-window path. Long menus scroll and window previews fit narrower or high-DPI displays. |
+| Pins, stacks and drag | An app inside a stack has its own Open, Move to Dock, and Remove from Stack actions. New Stack opens ready to name. Leaving a merge target disarms it, dropping an already-pinned app on itself preserves the pin, and a layout rebuild cancels a drag that still refers to the old slots. |
+| Launchpad and widgets | Compact Launchpad exposes Widgets and Controls alongside apps. The gallery uses the available width and points always-on cards to their Settings switch. Enter follows the visible search selection, a click must press and release the same action, and file replies are discarded as soon as their query changes. Adding a card to the dock carries its size. Moving one from Launchpad commits both changes together, and an invalid drop leaves it in place. |
+| Settings and Windows controls | Sign out, restart and shut down ask for confirmation in the Power menu. Audio cards without an endpoint offer Sound Settings. Wi-Fi scanning and joining have their own worker so controls and file search can continue. Display removal closes the helper for that screen. Explorer taskbar re-registration preserves the first takeover's settings and watchdog. |
+| Installer, recovery and live Windows services | Reviewed setup, start at sign-in, update and tray paths in source and exercised developer-build startup and clean shutdown. Installer-driven upgrades, physical display unplugging, audio-device switching, Wi-Fi association, and live account connections need separate runs with the corresponding hardware or accounts. |
+
+Repeatable desktop checks live in [test-dock-menus.ps1](../scripts/test-dock-menus.ps1), [test-launchpad.ps1](../scripts/test-launchpad.ps1), and [test-stacks.ps1](../scripts/test-stacks.ps1). They use the release executable and scratch settings. The Rust suite runs with `cargo test --workspace --locked --all-targets --no-fail-fast`, followed by `cargo test --workspace --locked --doc`. The live search test keeps its 150 ms budget and uses the median of three samples per query to reduce noise from a single VM scheduling pause.
+
+On the Windows VM, the 103 Rust tests passed. The native checks opened and closed fixture windows, resized and removed a dock widget, added a widget from the gallery, moved an app out of a stack, and checked stack dismissal and reordering. Launchpad passed its desktop checks at 1600×900 and 1280×960, including both compact tabs at 1280×960. Both themes opened the eight smoke surfaces and rendered a full widget sheet.
+
+Remaining usability and correctness findings include keyboard entry and screen-reader support for the dock, scrolling for stacks with more rows than the display can fit, simultaneous settings and Screen Time changes across displays, and watchdog handoff when a new dock starts immediately after a crash. AppBar placement also needs a multi-display check with the Windows taskbar visible. These need their own interaction or Windows recovery tests.
+
 ### Updates in place in Settings, and Launchpad closing reliably (2026-11-16, released in 0.2.8)
 
 | Problem (Dave) | Fix |

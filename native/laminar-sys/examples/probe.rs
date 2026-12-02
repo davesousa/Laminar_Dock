@@ -5,6 +5,7 @@
 
 use laminar_sys::*;
 use std::time::Instant;
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
 
 fn timed<T>(label: &str, f: impl FnOnce() -> T) -> T {
     let t = Instant::now();
@@ -14,8 +15,21 @@ fn timed<T>(label: &str, f: impl FnOnce() -> T) -> T {
 }
 
 fn main() {
-    println!("com_init_sta: {}", com_init_sta());
+    // Match the dock's worker lifecycle so the COM apartment is cleaned up
+    // before the process starts shutting down.
+    std::thread::spawn(run_probe).join().expect("Windows probe thread panicked");
+}
 
+fn run_probe() {
+    let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok();
+    println!("com_init_sta: {initialized}");
+    probe_windows();
+    if initialized {
+        unsafe { CoUninitialize() };
+    }
+}
+
+fn probe_windows() {
     // apps
     let apps = timed("apps::installed_apps (cold)", apps::installed_apps);
     let _ = timed("apps::installed_apps (warm)", apps::installed_apps);

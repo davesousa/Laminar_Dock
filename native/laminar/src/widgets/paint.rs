@@ -2068,7 +2068,10 @@ fn media(c: &Canvas, out: &mut Painted, k: MediaKind, x: &Ctx, wic: &IWICImaging
     let dense = matches!(sh, Shape::Mini | Shape::Dock);
     match k {
         MediaKind::Output => {
-            let vol = x.control.volume.unwrap_or(0.0);
+            let Some(vol) = x.control.volume else {
+                tile_sub(c, out, G_VOL, "Sound Settings", "No output device", false, BLUE, WAct::Open("ms-settings:sound".into()), dense);
+                return;
+            };
             let muted = x.control.muted == Some(true);
             let g = if muted { G_MUTE } else { G_VOL };
             let pct = format!("{:.0}%", vol * 100.0);
@@ -2096,7 +2099,10 @@ fn media(c: &Canvas, out: &mut Painted, k: MediaKind, x: &Ctx, wic: &IWICImaging
             return;
         }
         MediaKind::Mic => {
-            let muted = x.hub.mic_muted == Some(true);
+            let Some(muted) = x.hub.mic_muted else {
+                tile_sub(c, out, G_MIC, "Sound Settings", "No microphone", false, RED, WAct::Open("ms-settings:sound".into()), dense);
+                return;
+            };
             tile_sub(c, out, G_MIC, "Microphone", if muted { "Muted" } else { "On" }, muted, RED, WAct::Mic, dense);
             if muted {
                 // A slash across the plate's microphone.

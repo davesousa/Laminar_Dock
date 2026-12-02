@@ -6,14 +6,15 @@
 //! (`laminar.exe --monitor N --parent PID`). Helpers draw only their own dock,
 //! follow the same settings file live, and quit when the main dock exits.
 
+use std::os::windows::io::AsRawHandle;
 use std::process::Child;
 
-use windows::core::BOOL;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
+use windows::core::{w, BOOL};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, MONITORINFOF_PRIMARY, WM_CLOSE};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId, PostMessageW, MONITORINFOF_PRIMARY, WM_CLOSE};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Display {
@@ -54,13 +55,21 @@ impl Helpers {
     pub fn sync(&mut self, wanted: bool) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let count = all().len();
-        // Drop helpers that exited or whose display is gone.
-        self.children.retain_mut(|(i, c)| *i < count && matches!(c.try_wait(), Ok(None)));
         if !wanted {
             self.stop();
             return;
         }
+        let count = all().len();
+        self.children.retain_mut(|(index, child)| {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return false;
+            }
+            if *index >= count {
+                stop_helper(child);
+                return false;
+            }
+            true
+        });
         let Ok(exe) = std::env::current_exe() else { return };
         for i in 1..count {
             if self.children.iter().any(|(k, _)| *k == i) {
@@ -80,8 +89,8 @@ impl Helpers {
     }
 
     pub fn stop(&mut self) {
-        for (_, mut c) in self.children.drain(..) {
-            let _ = c.kill();
+        for (_, mut child) in self.children.drain(..) {
+            stop_helper(&mut child);
         }
     }
 }
@@ -89,6 +98,36 @@ impl Helpers {
 impl Drop for Helpers {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Let the helper remove its AppBar before exiting. A helper that hasn't created
+/// its window yet or cannot process WM_CLOSE still needs to release its slot.
+fn stop_helper(child: &mut Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    let handle = HANDLE(child.as_raw_handle());
+    unsafe {
+        let mut previous = None;
+        while let Ok(hwnd) = FindWindowExW(None, previous, w!("LaminarDock"), None) {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == child.id() {
+                if PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok()
+                    && WaitForSingleObject(handle, 150) == WAIT_OBJECT_0
+                {
+                    return;
+                }
+                break;
+            }
+            previous = Some(hwnd);
+        }
+        if child.kill().is_ok() {
+            // Wait briefly for the named per-monitor mutex to be released before
+            // the user can immediately turn the extra docks back on.
+            WaitForSingleObject(handle, 150);
+        }
     }
 }
 

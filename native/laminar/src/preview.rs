@@ -40,6 +40,75 @@ pub enum Hit {
     Close(HWND),
 }
 
+const MAX_PREVIEWS: usize = 6;
+
+struct Layout {
+    cols: usize,
+    pad: f32,
+    gap: f32,
+    width: f32,
+    height: f32,
+    card_w: f32,
+    card_h: f32,
+    head_h: f32,
+    shot_h: f32,
+}
+
+impl Layout {
+    fn new(count: usize, scale: f32, bottom: i32, monitor: RECT) -> Self {
+        // Allow for the shared panel's shadow on all sides and keep the bottom
+        // of the content above the dock opener.
+        let shadow_room = (30.0 * scale).ceil();
+        let max_w = ((monitor.right - monitor.left) as f32 - 2.0 * shadow_room).max(1.0);
+        let max_h = (((bottom.min(monitor.bottom) - monitor.top) as f32 - shadow_room)
+            .min((monitor.bottom - monitor.top) as f32 - 2.0 * shadow_room))
+        .max(1.0);
+        let count = count.clamp(1, MAX_PREVIEWS);
+        let pad = (10.0 * scale).min(max_w.min(max_h) / 8.0).floor();
+        let gap = (8.0 * scale).min(((max_w - 2.0 * pad) / count as f32) / 4.0).floor();
+        let head = (30.0 * scale).ceil();
+
+        // Keep titles readable by wrapping cards. If vertical room is tight,
+        // prefer a denser row so every window still has its open and close actions.
+        let preferred_cols = ((max_w - 2.0 * pad + gap) / (160.0 * scale + gap)).floor() as usize;
+        let max_rows = (((max_h - 2.0 * pad + gap) / (head + gap)).floor() as usize).clamp(1, count);
+        let rows = count.div_ceil(preferred_cols.max(count.div_ceil(max_rows)).min(count));
+        let cols = count.div_ceil(rows);
+        let card_w = ((max_w - 2.0 * pad - (cols - 1) as f32 * gap) / cols as f32).min(228.0 * scale).floor().max(1.0);
+        let max_card_h = ((max_h - 2.0 * pad - (rows - 1) as f32 * gap) / rows as f32).floor().max(1.0);
+        let head_h = head.min(max_card_h);
+        let shot = ((card_w - 12.0 * scale) * 0.62).min(max_card_h - head_h - 12.0 * scale).floor();
+        let shot_h = if shot >= 48.0 * scale { shot } else { 0.0 };
+        let card_h = head_h + if shot_h > 0.0 { shot_h + 12.0 * scale } else { 0.0 };
+
+        Self {
+            cols,
+            pad,
+            gap,
+            width: 2.0 * pad + cols as f32 * card_w + (cols - 1) as f32 * gap,
+            height: 2.0 * pad + rows as f32 * card_h + (rows - 1) as f32 * gap,
+            card_w,
+            card_h,
+            head_h,
+            shot_h,
+        }
+    }
+
+    fn card_pos(&self, index: usize, count: usize) -> (f32, f32) {
+        let row = index / self.cols;
+        let col = index % self.cols;
+        let row_len = (count - row * self.cols).min(self.cols);
+        let indent = ((self.cols - row_len) as f32 * (self.card_w + self.gap) / 2.0).floor();
+        (self.pad + indent + col as f32 * (self.card_w + self.gap), self.pad + row as f32 * (self.card_h + self.gap))
+    }
+
+    fn close_rect(&self, x: f32, y: f32, scale: f32) -> (f32, f32, f32, f32) {
+        let size = (24.0 * scale).min(self.head_h).min(self.card_w / 2.0);
+        let inset = (5.0 * scale).min((self.card_w - size) / 2.0);
+        (x + self.card_w - size - inset, y + (self.head_h - size) / 2.0, size, size)
+    }
+}
+
 impl Preview {
     pub fn new(c: &Compositor) -> Result<Self> {
         Ok(Self { popup: Popup::new(c, false)?, thumbs: Vec::new(), hover: None, hover_close: false, open: false, key: String::new() })
@@ -79,17 +148,9 @@ impl Preview {
         self.unregister();
         self.key = key.to_string();
         let s = scale;
-        let wins: Vec<&Win> = wins.iter().take(6).collect();
-        let pad = 10.0 * s;
-        let gap = 8.0 * s;
-        let card_w = (228.0 * s).round();
-        let head_h = 26.0 * s;
-        // Thumbnail heights follow each window's aspect ratio (within limits).
-        let shot_h = (card_w - 12.0 * s) * 0.62;
-        let card_h = (head_h + shot_h + 12.0 * s).round();
-        let n = wins.len().max(1) as f32;
-        let w = (pad * 2.0 + n * card_w + (n - 1.0) * gap).round();
-        let h = (pad * 2.0 + card_h).round();
+        let wins = &wins[..wins.len().min(MAX_PREVIEWS)];
+        let layout = Layout::new(wins.len(), s, bottom, monitor);
+        let Layout { width: w, height: h, card_w, card_h, head_h, shot_h, .. } = layout;
 
         let root = &self.popup.root;
         root.Children()?.RemoveAll()?;
@@ -102,27 +163,29 @@ impl Preview {
         let r = ui::clamp_rect(RECT { left, top, right: left + ww, bottom: top + wh }, monitor);
 
         for (i, win) in wins.iter().enumerate() {
-            let x = pad + i as f32 * (card_w + gap);
-            let y = pad;
+            let (x, y) = layout.card_pos(i, wins.len());
             // Hover highlight behind the card.
             let (hl, _, _) = ui::rounded(c, card_w, card_h, 10.0 * s, theme::fill_2())?;
             hl.SetOffset(v3(x, y, 0.0))?;
             hl.SetOpacity(0.0)?;
             panel.content.Children()?.InsertAtTop(&hl)?;
             // Header: app icon + title + close button.
-            if let Some(b) = app_icon {
+            let icon = app_icon.filter(|_| card_w >= 120.0 * s);
+            if let Some(b) = icon {
                 let ic = c.CreateSpriteVisual()?;
                 ic.SetBrush(b)?;
                 ic.SetSize(ui::v2(16.0 * s, 16.0 * s))?;
-                ic.SetOffset(v3(x + 8.0 * s, y + (head_h - 16.0 * s) / 2.0 + 2.0 * s, 0.0))?;
+                ic.SetOffset(v3(x + 8.0 * s, y + (head_h - 16.0 * s) / 2.0, 0.0))?;
                 panel.content.Children()?.InsertAtTop(&ic)?;
             }
             let title = if win.title.is_empty() { "Window".to_string() } else { win.title.clone() };
-            let (t, _tw, th) = ui::text(c, gfx, &title, &TextStyle { px: 12.0 * s, max_w: Some(card_w - 60.0 * s), ..Default::default() })?;
-            t.SetOffset(v3(x + 30.0 * s, (y + (head_h - th) / 2.0 + 2.0 * s).round(), 0.0))?;
+            let close = layout.close_rect(x, y, s);
+            let title_x = x + if icon.is_some() { 30.0 * s } else { 8.0 * s };
+            let title_w = (close.0 - title_x - 4.0 * s).max(1.0);
+            let (t, _tw, th) = ui::text(c, gfx, &title, &TextStyle { px: 12.0 * s, max_w: Some(title_w), ..Default::default() })?;
+            t.SetOffset(v3(title_x, (y + (head_h - th) / 2.0).round(), 0.0))?;
             panel.content.Children()?.InsertAtTop(&t)?;
-            let cs = 20.0 * s;
-            let close = (x + card_w - cs - 5.0 * s, y + (head_h - cs) / 2.0 + 2.0 * s, cs, cs);
+            let cs = close.2;
             let (cb, _, _) = ui::rounded(c, cs, cs, cs / 2.0, rgba(232, 17, 35, 1.0))?;
             cb.SetOffset(v3(close.0, close.1, 0.0))?;
             cb.SetOpacity(0.0)?;
@@ -131,6 +194,19 @@ impl Preview {
             xg.SetOffset(v3((close.0 + (cs - xw) / 2.0).round(), (close.1 + (cs - xh) / 2.0).round(), 0.0))?;
             xg.SetOpacity(0.75)?;
             panel.content.Children()?.InsertAtTop(&xg)?;
+
+            let mut preview = Thumb {
+                hwnd: win.hwnd,
+                thumb: None,
+                card: (m + x, m + y, card_w, card_h),
+                close: (m + close.0, m + close.1, close.2, close.3),
+                highlight: hl,
+                close_bg: cb,
+            };
+            if shot_h == 0.0 {
+                self.thumbs.push(preview);
+                continue;
+            }
 
             // Thumbnail area (DWM draws the live window here).
             let sx = x + 6.0 * s;
@@ -145,20 +221,20 @@ impl Preview {
             // top of our content), show the app icon and "Minimized" in case it has none.
             let minimized = unsafe { IsIconic(win.hwnd).as_bool() };
             if minimized {
-                let isz = 40.0 * s;
                 let (mt, mw, mh) = ui::text(c, gfx, "Minimized", &TextStyle { px: 12.0 * s, color: theme::text_3(), ..Default::default() })?;
-                let top = sy + (shot_h - isz - 6.0 * s - mh) / 2.0;
-                if let Some(b) = app_icon {
+                let isz = (40.0 * s).min(shot_h - 6.0 * s - mh).max(0.0);
+                let icon_h = if app_icon.is_some() && isz >= 16.0 * s { isz + 6.0 * s } else { 0.0 };
+                let top = sy + (shot_h - icon_h - mh) / 2.0;
+                if let Some(b) = app_icon.filter(|_| icon_h > 0.0) {
                     let ic = c.CreateSpriteVisual()?;
                     ic.SetBrush(b)?;
                     ic.SetSize(ui::v2(isz, isz))?;
                     ic.SetOffset(v3((sx + (sw - isz) / 2.0).round(), top.round(), 0.0))?;
                     panel.content.Children()?.InsertAtTop(&ic)?;
                 }
-                mt.SetOffset(v3((sx + (sw - mw) / 2.0).round(), (top + isz + 6.0 * s).round(), 0.0))?;
+                mt.SetOffset(v3((sx + (sw - mw) / 2.0).round(), (top + icon_h).round(), 0.0))?;
                 panel.content.Children()?.InsertAtTop(&mt)?;
             }
-            let mut thumb = None;
             if let Ok(h) = unsafe { DwmRegisterThumbnail(self.popup.hwnd, win.hwnd) } {
                 // Fit the source into the well, keeping its aspect ratio.
                 let src = unsafe { DwmQueryThumbnailSourceSize(h) }.unwrap_or_default();
@@ -167,14 +243,7 @@ impl Preview {
                     unsafe {
                         let _ = DwmUnregisterThumbnail(h);
                     }
-                    self.thumbs.push(Thumb {
-                        hwnd: win.hwnd,
-                        thumb: None,
-                        card: (m + x, m + y, card_w, card_h),
-                        close: (m + close.0, m + close.1, close.2, close.3),
-                        highlight: hl,
-                        close_bg: cb,
-                    });
+                    self.thumbs.push(preview);
                     continue;
                 }
                 let (srcw, srch) = (src.cx.max(1) as f32, src.cy.max(1) as f32);
@@ -193,16 +262,9 @@ impl Preview {
                 unsafe {
                     let _ = DwmUpdateThumbnailProperties(h, &props);
                 }
-                thumb = Some(h);
+                preview.thumb = Some(h);
             }
-            self.thumbs.push(Thumb {
-                hwnd: win.hwnd,
-                thumb,
-                card: (m + x, m + y, card_w, card_h),
-                close: (m + close.0, m + close.1, close.2, close.3),
-                highlight: hl,
-                close_bg: cb,
-            });
+            self.thumbs.push(preview);
         }
         root.Children()?.InsertAtTop(&panel.root)?;
         // Rise in from just below.
@@ -267,5 +329,48 @@ impl Preview {
 impl Drop for Preview {
     fn drop(&mut self) {
         self.unregister();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_layout(layout: &Layout, count: usize, scale: f32, width: f32, height: f32) {
+        // The visual panel adds 28 DIPs of shadow to each side.
+        let margin = (28.0 * scale).ceil();
+        assert!(layout.width + 2.0 * margin <= width);
+        assert!(layout.height + margin <= height);
+        for i in 0..count {
+            let (x, y) = layout.card_pos(i, count);
+            assert!(x >= 0.0 && x + layout.card_w <= layout.width);
+            assert!(y >= 0.0 && y + layout.card_h <= layout.height);
+            let (cx, cy, cw, ch) = layout.close_rect(x, y, scale);
+            assert!(cx > x && cx + cw <= x + layout.card_w);
+            assert!(cy >= y && cy + ch <= y + layout.card_h);
+            assert_eq!(cw, 24.0 * scale);
+            assert_eq!(ch, 24.0 * scale);
+        }
+    }
+
+    #[test]
+    fn six_previews_fit_small_monitor_at_normal_and_high_dpi() {
+        let monitor = RECT { left: -1280, top: -100, right: 0, bottom: 620 };
+        for scale in [1.0, 1.5, 2.0] {
+            let layout = Layout::new(6, scale, 520, monitor);
+            check_layout(&layout, 6, scale, 1280.0, 620.0);
+            assert!(layout.shot_h > 0.0);
+            if scale > 1.0 {
+                assert!(layout.cols < 6);
+            }
+        }
+    }
+
+    #[test]
+    fn compact_preview_preserves_all_six_cards_and_close_targets() {
+        let monitor = RECT { left: 0, top: 0, right: 640, bottom: 480 };
+        let layout = Layout::new(6, 1.0, 110, monitor);
+        check_layout(&layout, 6, 1.0, 640.0, 110.0);
+        assert_eq!(layout.shot_h, 0.0);
     }
 }

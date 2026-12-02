@@ -33,7 +33,7 @@ use crate::gfx::Gfx;
 use crate::iconcache::IconCache;
 use crate::menu::{Menu, MenuItem};
 use crate::preview::{Hit as PreviewHit, Preview};
-use crate::stack::{StackApp, StackView};
+use crate::stack::{StackApp, StackView, WM_STACK_MOUSE_DOWN};
 use crate::launchpad::{self as lp, Act, Launchpad};
 use crate::services::{self, ControlState, Reply, Req, Services, WM_APP_SVC};
 use laminar_sys::apps::AppEntry;
@@ -149,12 +149,18 @@ const CMD_STACK_UNGROUP: usize = 32;
 const CMD_STACK_REMOVE: usize = 33;
 const CMD_NEW_STACK: usize = 34;
 const CMD_STACK_RENAME: usize = 35;
+const CMD_STACK_APP_OPEN: usize = 36;
+const CMD_STACK_APP_MOVE: usize = 37;
+const CMD_STACK_APP_REMOVE: usize = 38;
 const CMD_ADD_TO_STACK_BASE: usize = 2000;
 const CMD_POWER_LOCK: usize = 40;
 const CMD_POWER_SIGNOUT: usize = 41;
 const CMD_POWER_SLEEP: usize = 42;
 const CMD_POWER_RESTART: usize = 43;
 const CMD_POWER_SHUTDOWN: usize = 44;
+const CMD_CONFIRM_SIGNOUT: usize = 45;
+const CMD_CONFIRM_RESTART: usize = 46;
+const CMD_CONFIRM_SHUTDOWN: usize = 47;
 const CMD_LP_OPEN: usize = 50;
 const CMD_LP_ADMIN: usize = 51;
 const CMD_LP_DOCK: usize = 52;
@@ -501,6 +507,7 @@ struct Dock {
     stack_view: StackView,
     /// Stack (pin index) the open menu is about.
     menu_stack: Option<usize>,
+    menu_stack_app: Option<(usize, String)>,
     /// Launchpad and the data it shows (fetched by the services worker).
     launchpad: Launchpad,
     services: Services,
@@ -540,6 +547,7 @@ struct Dock {
     lp_menu_app: Option<String>,
     /// An app tile pressed in Launchpad (id, x, y) — becomes a drag into the dock if moved.
     lp_press: Option<(String, f32, f32)>,
+    lp_click: Option<Act>,
     /// What the open menu is about: the app item (if any) and its windows.
     menu_ctx: Option<(Option<Item>, Vec<Win>)>,
     // system integration (off in --measure / --demo-hover)
@@ -949,6 +957,14 @@ impl Dock {
         }
         self.icons.flush();
         if force || clean != self.items {
+            // A shell rescan can move the tile under a held pointer. Finish an active
+            // drag before replacing the slots that its source and target refer to.
+            if self.drag.is_some() {
+                self.end_drag(false);
+            }
+            self.pressed = None;
+            self.press = None;
+            self.hide_preview();
             self.items = clean;
             if let Err(e) = self.rebuild() {
                 eprintln!("rebuild failed: {e:?}");
@@ -1703,7 +1719,7 @@ impl Dock {
             let mut p = POINT::default();
             let _ = get_cursor_pos(&mut p);
             let edge = self.monitor.bottom - (self.cfg.reveal_zone * self.scale).round() as i32 - 1;
-            if p.y >= edge && p.x >= self.monitor.left && p.x < self.monitor.right {
+            if p.y >= edge && p.y < self.monitor.bottom && p.x >= self.monitor.left && p.x < self.monitor.right {
                 trace!("reveal: pointer rested at the bottom edge ({}, {})", p.x, p.y);
                 self.set_tucked(false);
                 // If the pointer never reaches the shelf, hide again.
@@ -1771,7 +1787,7 @@ impl Dock {
 
     /// Windows taskbar behaviour: launch if closed; bring to front if behind;
     /// minimize (or cycle windows) if already in front.
-    fn on_click(&mut self, i: usize) {
+    fn on_click(&mut self, i: usize, new_window: bool) {
         self.hide_preview();
         let it = self.items[i].clone();
         // Opening or switching to something from the dock leaves Launchpad. (Clicking the
@@ -1786,8 +1802,8 @@ impl Dock {
             Kind::Separator => {}
             Kind::Widget => self.widget_click(i),
             Kind::Stack => {
-                if self.stack_view.open {
-                    self.stack_view.hide();
+                if self.is_open_stack(i) {
+                    self.dismiss_stack();
                 } else {
                     self.open_stack(i);
                 }
@@ -1795,7 +1811,7 @@ impl Dock {
             Kind::App => {
                 let wins = self.item_windows(&it);
                 let fg = tracker::foreground();
-                if wins.is_empty() {
+                if new_window || wins.is_empty() {
                     let _ = self.bounce(i);
                     apps::launch(&it.key);
                 } else if wins.iter().any(|w| w.hwnd == fg) {
@@ -1819,6 +1835,10 @@ impl Dock {
         let app = item.clone().filter(|it| it.kind == Kind::App);
         let wins = app.as_ref().map(|it| self.item_windows(it)).unwrap_or_default();
         let mut m: Vec<MenuItem> = Vec::new();
+        self.menu_stack = None;
+        self.menu_stack_app = None;
+        self.menu_widget = None;
+        self.menu_lpw = None;
         if let Some(it) = &app {
             let name = self.names.get(&it.key).cloned().unwrap_or_else(|| it.key.clone());
             m.push(MenuItem::header(name));
@@ -1833,9 +1853,9 @@ impl Dock {
                 }
                 m.push(MenuItem::sep());
             }
-            m.push(MenuItem::item("Open New Window", CMD_NEW).shortcut("Shift+Click"));
+            m.push(if wins.is_empty() { MenuItem::item("Open", CMD_NEW) } else { MenuItem::item("Open New Window", CMD_NEW).shortcut("Shift+Click") });
             m.push(MenuItem::sep());
-            m.push(MenuItem::item("Keep in Dock", CMD_PIN).checked(it.pinned));
+            m.push(MenuItem::item(if it.pinned { "Unpin from Dock" } else { "Pin to Dock" }, CMD_PIN));
             if it.pinned {
                 m.push(MenuItem::item("Add Separator After", CMD_ADD_SEP));
                 for (n, p) in self.cfg.pins.iter().enumerate() {
@@ -1850,14 +1870,12 @@ impl Dock {
                 let label = if wins.len() == 1 { "Close Window".to_string() } else { format!("Close All {} Windows", wins.len()) };
                 m.push(MenuItem::item(label, CMD_CLOSE).danger());
             }
-            m.push(MenuItem::sep());
         } else if let Some((n, name, _)) = item.as_ref().filter(|it| it.kind == Kind::Stack).and_then(|it| self.stack_of(&it.key)) {
             m.push(MenuItem::header(name));
             m.push(MenuItem::item("Open", CMD_STACK_OPEN));
             m.push(MenuItem::item("Rename Stack…", CMD_STACK_RENAME));
             m.push(MenuItem::item("Ungroup Stack", CMD_STACK_UNGROUP));
             m.push(MenuItem::item("Remove from Dock", CMD_STACK_REMOVE).danger());
-            m.push(MenuItem::sep());
             self.menu_stack = Some(n);
         } else if let Some((it, def)) = item.as_ref().filter(|it| it.kind == Kind::Widget).and_then(|it| widget_of(&it.key).map(|d| (it.clone(), d))) {
             m.push(MenuItem::header(def.name.to_string()));
@@ -1877,45 +1895,48 @@ impl Dock {
                     m.push(MenuItem::item(format!("{mins} min"), CMD_TIMER_MIN_BASE + mins).checked(mins == cur));
                 }
             }
-            m.push(MenuItem::sep());
+            if m.len() > 1 {
+                m.push(MenuItem::sep());
+            }
             m.extend(self.dock_size_items(&it.key));
             m.push(MenuItem::sep());
             let in_lp = self.cfg.launchpad_widgets.iter().chain(self.cfg.right_widgets.iter()).any(|w| w.id() == def.id);
             m.push(MenuItem::item("Show in Launchpad", CMD_WIDGET_TO_LP).checked(in_lp));
             m.push(MenuItem::item("Remove from Dock", CMD_WIDGET_REMOVE).danger());
-            m.push(MenuItem::sep());
         } else if item.as_ref().map(|it| it.kind == Kind::Trash).unwrap_or(false) {
             m.push(MenuItem::item("Open Recycle Bin", CMD_TRASH_OPEN));
-            m.push(MenuItem::sep());
         } else if item.as_ref().map(|it| it.kind == Kind::Update).unwrap_or(false) {
             m.extend(self.update_menu_items());
-            m.push(MenuItem::sep());
-        } else if item.as_ref().map(|it| it.kind == Kind::Launch).unwrap_or(false) {
-            m.push(MenuItem::item("Task Manager", CMD_TASKMGR).shortcut("Ctrl+Shift+Esc"));
-            m.push(MenuItem::item("Settings", CMD_WINSETTINGS));
-            m.push(MenuItem::item("File Explorer", CMD_EXPLORER));
-            m.push(MenuItem::item("Terminal", CMD_TERMINAL));
-            m.push(MenuItem::sep());
-        }
-        if let Some(sep) = self.separator_at(x) {
+        } else if let Some(sep) = item.is_none().then(|| self.separator_at(x)).flatten() {
             m.push(MenuItem::item("Remove Separator", CMD_REMOVE_SEP_BASE + sep));
+        } else if item.as_ref().is_none_or(|it| it.kind == Kind::Launch) {
+            m.push(MenuItem::item("Dock Settings…", CMD_SETTINGS));
+            m.push(MenuItem::item("Automatically Hide the Dock", CMD_AUTOHIDE).checked(self.cfg.auto_hide));
+            m.push(MenuItem::item("Magnification", CMD_MAGNIFY).checked(self.cfg.magnify));
+            m.push(MenuItem::item("Hide the Windows Taskbar", CMD_TASKBAR).checked(self.cfg.hide_windows_taskbar));
+            if crate::updater::installed() {
+                m.push(MenuItem::item("Check for Updates…", CMD_UPDATE_CHECK));
+            }
+            if item.is_some() {
+                m.push(MenuItem::sep());
+                m.push(MenuItem::item("Task Manager", CMD_TASKMGR).shortcut("Ctrl+Shift+Esc"));
+                m.push(MenuItem::item("Windows Settings", CMD_WINSETTINGS));
+                m.push(MenuItem::item("File Explorer", CMD_EXPLORER));
+                m.push(MenuItem::item("Terminal", CMD_TERMINAL));
+            }
             m.push(MenuItem::sep());
+            m.push(MenuItem::item("Quit Laminar", CMD_QUIT).danger());
         }
-        m.push(MenuItem::item("Automatically Hide the Dock", CMD_AUTOHIDE).checked(self.cfg.auto_hide));
-        m.push(MenuItem::item("Magnification", CMD_MAGNIFY).checked(self.cfg.magnify));
-        m.push(MenuItem::item("Hide the Windows Taskbar", CMD_TASKBAR).checked(self.cfg.hide_windows_taskbar));
-        m.push(MenuItem::sep());
-        m.push(MenuItem::item("Dock Settings…", CMD_SETTINGS));
-        if crate::updater::installed() {
-            m.push(MenuItem::item("Check for Updates…", CMD_UPDATE_CHECK));
+
+        if m.is_empty() {
+            return;
         }
-        m.push(MenuItem::item("Quit Laminar", CMD_QUIT));
+        if testctl() {
+            trace!("dock menu: {:?}", m.iter().filter(|it| it.cmd != 0).map(|it| it.label.as_str()).collect::<Vec<_>>());
+        }
 
         self.hide_preview();
-        self.stack_view.hide();
-        if !item.as_ref().map(|it| it.kind == Kind::Stack).unwrap_or(false) {
-            self.menu_stack = None;
-        }
+        self.dismiss_stack();
         self.menu_ctx = Some((app, wins));
         self.menu_open = true;
         let mut p = POINT::default();
@@ -1936,7 +1957,7 @@ impl Dock {
             if it.kind == Kind::Separator && it.pinned && x >= l - 4.0 && x < l + self.geo.sep_w + 4.0 {
                 return it.key.strip_prefix("::sep").and_then(|n| n.parse().ok());
             }
-            acc += (scales[i] - 1.0) * self.geo.b;
+            acc += (scales[i] - 1.0) * self.geo.vw[i];
         }
         None
     }
@@ -2083,8 +2104,9 @@ impl Dock {
 
     fn open_menu_at_cursor(&mut self, m: Vec<MenuItem>) {
         self.hide_preview();
-        self.stack_view.hide();
+        self.dismiss_stack();
         self.menu_stack = None;
+        self.menu_stack_app = None;
         self.menu_ctx = None;
         self.menu_open = true;
         let mut p = POINT::default();
@@ -2137,7 +2159,7 @@ impl Dock {
         use crate::updater::Status;
         let st = crate::updater::status();
         trace!("update check: {st:?}");
-        let manual = self.app_update_manual;
+        let manual = std::mem::take(&mut self.app_update_manual);
         match &st {
             Status::Ready(v) => {
                 self.app_update = Some(v.clone());
@@ -2147,14 +2169,12 @@ impl Dock {
                 }
             }
             Status::UpToDate if manual => {
-                self.app_update_manual = false;
                 self.notice(&[format!("Laminar {} is up to date", crate::updater::version_label())]);
             }
             Status::Failed(e) if manual => {
-                self.app_update_manual = false;
                 self.notice(&["Couldn't check for updates".into(), e.chars().take(80).collect()]);
             }
-            _ => self.app_update_manual = false,
+            _ => {}
         }
         self.lp_render_about();
     }
@@ -2352,13 +2372,27 @@ impl Dock {
                 self.close_launchpad();
                 self.services.send(Req::Power(services::Power::Lock));
             }
-            CMD_POWER_SIGNOUT => self.services.send(Req::Power(services::Power::SignOut)),
             CMD_POWER_SLEEP => {
                 self.close_launchpad();
                 self.services.send(Req::Power(services::Power::Sleep));
             }
-            CMD_POWER_RESTART => self.services.send(Req::Power(services::Power::Restart)),
-            CMD_POWER_SHUTDOWN => self.services.send(Req::Power(services::Power::ShutDown)),
+            CMD_POWER_SIGNOUT | CMD_POWER_RESTART | CMD_POWER_SHUTDOWN => {
+                let (question, label, confirm) = match cmd {
+                    CMD_POWER_SIGNOUT => ("Sign out of Windows?", "Sign Out", CMD_CONFIRM_SIGNOUT),
+                    CMD_POWER_RESTART => ("Restart this PC?", "Restart", CMD_CONFIRM_RESTART),
+                    _ => ("Shut down this PC?", "Shut Down", CMD_CONFIRM_SHUTDOWN),
+                };
+                self.open_menu_at_cursor(vec![MenuItem::header(question), MenuItem::item(label, confirm).danger(), MenuItem::item("Cancel", 0)]);
+            }
+            CMD_CONFIRM_SIGNOUT | CMD_CONFIRM_RESTART | CMD_CONFIRM_SHUTDOWN => {
+                let power = match cmd {
+                    CMD_CONFIRM_SIGNOUT => services::Power::SignOut,
+                    CMD_CONFIRM_RESTART => services::Power::Restart,
+                    _ => services::Power::ShutDown,
+                };
+                self.close_launchpad();
+                self.services.send(Req::Power(power));
+            }
             CMD_STACK_OPEN => {
                 if let Some(n) = self.menu_stack.take() {
                     if let Some(i) = self.items.iter().position(|it| it.key == format!("::stack{n}")) {
@@ -2397,13 +2431,38 @@ impl Dock {
                     });
                 }
             }
+            CMD_STACK_APP_OPEN | CMD_STACK_APP_MOVE | CMD_STACK_APP_REMOVE => {
+                if let Some((pin, id)) = self.menu_stack_app.take() {
+                    if cmd == CMD_STACK_APP_OPEN {
+                        self.dismiss_stack();
+                        self.open_app(&id);
+                    } else {
+                        self.dismiss_stack();
+                        self.save_and_apply(|cfg| {
+                            if let Some(Pin::Stack { apps, .. }) = cfg.pins.get_mut(pin) {
+                                apps.retain(|app| app != &id);
+                                if cmd == CMD_STACK_APP_MOVE && !cfg.pins.iter().any(|p| p.app() == Some(id.as_str())) {
+                                    cfg.pins.insert(pin + 1, Pin::Id(id));
+                                }
+                            }
+                        });
+                        if let Some(i) = self.items.iter().position(|it| it.key == format!("::stack{pin}")) {
+                            self.open_stack(i);
+                        }
+                    }
+                }
+            }
             CMD_NEW_STACK => {
                 if let Some(it) = item {
-                    self.save_and_apply(|c| {
-                        if let Some(i) = c.pins.iter().position(|p| p.app() == Some(it.key.as_str())) {
-                            c.pins[i] = Pin::Stack { stack: "New Stack".into(), apps: vec![it.key.clone()] };
+                    if let Some(i) = self.cfg.pins.iter().position(|p| p.app() == Some(it.key.as_str())) {
+                        self.save_and_apply(|c| c.pins[i] = Pin::Stack { stack: "New Stack".into(), apps: vec![it.key.clone()] });
+                        if let Some(slot) = self.items.iter().position(|it| it.key == format!("::stack{i}")) {
+                            self.open_stack(slot);
+                            if self.stack_view.open {
+                                self.stack_view.begin_rename(&self.compositor, &self.gfx);
+                            }
                         }
-                    });
+                    }
                 }
             }
             c if c >= CMD_ADD_TO_STACK_BASE => {
@@ -2414,8 +2473,8 @@ impl Dock {
                             if !apps.contains(&it.key) {
                                 apps.push(it.key.clone());
                             }
+                            cfg.pins.retain(|p| p.app() != Some(it.key.as_str()));
                         }
-                        cfg.pins.retain(|p| p.app() != Some(it.key.as_str()));
                     });
                 }
             }
@@ -2480,10 +2539,12 @@ impl Dock {
                     }
                 }
                 WM_LBUTTONDOWN => {
-                    if let Some(Act::App(id)) = self.launchpad.act_at(x, y) {
-                        self.lp_press = Some((id, x, y));
+                    let act = self.launchpad.act_at(x, y);
+                    if let Some(Act::App(id)) = &act {
+                        self.lp_press = Some((id.clone(), x, y));
                     }
-                    match self.launchpad.act_at(x, y) {
+                    self.lp_click = act.clone();
+                    match act {
                         Some(Act::Card(p) | Act::Widget(p, _, _)) => {
                             // Press: the card dips; holding lifts it, moving drags it.
                             self.lpw_press = Some((crate::launchpad::DragSrc::Col(p), x, y));
@@ -2514,11 +2575,13 @@ impl Dock {
                 }
                 WM_LBUTTONUP => {
                     self.lp_press = None;
+                    let click = self.lp_click.take();
                     let was_pressed = self.lpw_press.take().is_some();
                     unsafe {
                         let _ = KillTimer(Some(self.hwnd), T_LP_HOLD);
                     }
                     if self.launchpad.dragging() {
+                        self.lp_drag_move(x, y);
                         self.lp_end_drag();
                     } else if let Some(a) = self.lp_drag.take() {
                         unsafe {
@@ -2533,7 +2596,13 @@ impl Dock {
                             }
                         }
                         if let Some(a) = self.launchpad.act_at(x, y) {
-                            self.lp_act(a);
+                            let same_target = match (&click, &a) {
+                                (Some(Act::Widget(from, action, _)), Act::Widget(to, released, _)) => from == to && action == released,
+                                _ => click.as_ref() == Some(&a),
+                            };
+                            if same_target {
+                                self.lp_act(a);
+                            }
                         }
                     }
                 }
@@ -2656,12 +2725,20 @@ impl Dock {
             let c = self.compositor.clone();
             match msg {
                 WM_MOUSEMOVE => self.stack_view.on_move(&c, x, y),
-                WM_LBUTTONDOWN | WM_RBUTTONDOWN if self.stack_view.outside(x, y) => {
-                    // Clicked the invisible shadow margin: that's clicking away. Save a
-                    // rename in progress and close, as for a click anywhere else.
-                    let ev = self.stack_view.commit_rename(&c, &self.gfx);
-                    self.stack_view.hide();
-                    self.stack_event(ev);
+                WM_STACK_MOUSE_DOWN if self.stack_view.open => {
+                    let p = POINT { x: x as i32, y: y as i32 };
+                    let hit = unsafe { WindowFromPoint(p) };
+                    // Let the popup handle its shadow margin and the dock handle a left
+                    // click on a stack opener. Other windows still receive the click.
+                    if hit != hwnd
+                        && !(hit == self.hwnd && wp.0 as u32 == WM_LBUTTONDOWN)
+                        && !(hit == self.menu.hwnd() && self.menu.open && self.menu_stack_app.is_some())
+                    {
+                        self.dismiss_stack();
+                    }
+                }
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN if self.stack_view.outside(x, y) => {
+                    self.dismiss_stack();
                 }
                 WM_LBUTTONDOWN => {
                     let ev = self.stack_view.on_down(&c, &self.gfx, x, y);
@@ -2677,6 +2754,11 @@ impl Dock {
                     }
                     self.stack_event(ev);
                 }
+                WM_RBUTTONUP => {
+                    if let Some(id) = self.stack_view.app_at(x, y).map(str::to_owned) {
+                        self.open_stack_app_menu(id);
+                    }
+                }
                 WM_CAPTURECHANGED => self.stack_view.cancel_drag(&c),
                 WM_CHAR => {
                     let ch = char::from_u32(wp.0 as u32).unwrap_or('\0');
@@ -2686,16 +2768,13 @@ impl Dock {
                     let vk = wp.0 as u16;
                     let (handled, ev) = self.stack_view.key_down(&c, &self.gfx, vk);
                     if !handled && vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 {
-                        self.stack_view.hide();
+                        self.dismiss_stack();
                     }
                     self.stack_event(ev);
                 }
                 WM_ACTIVATE => {
-                    if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                        // Clicking away saves a rename in progress, like Finder.
-                        let ev = self.stack_view.commit_rename(&c, &self.gfx);
-                        self.stack_view.hide();
-                        self.stack_event(ev);
+                    if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE && !(self.menu.open && self.menu_stack_app.is_some()) {
+                        self.dismiss_stack();
                     }
                 }
                 _ => return None,
@@ -2742,7 +2821,8 @@ impl Dock {
             let (x, y) = lparam_xy(lp);
             match msg {
                 WM_MOUSEMOVE => self.menu.on_move(&self.compositor, x, y),
-                WM_LBUTTONUP | WM_RBUTTONUP => {
+                WM_MOUSEWHEEL => self.menu.on_wheel(&self.compositor, (wp.0 >> 16) as i16, POINT { x: x as i32, y: y as i32 }),
+                WM_LBUTTONUP => {
                     if let Some(cmd) = self.menu.on_click(x, y) {
                         self.menu_choose(Some(cmd));
                     }
@@ -2769,8 +2849,44 @@ impl Dock {
 
     // ---------------------------------------------------------------- stacks
 
+    fn open_stack_app_menu(&mut self, id: String) {
+        let label = self.names.get(&id).cloned().unwrap_or_else(|| id.clone());
+        let items = vec![
+            MenuItem::header(label),
+            MenuItem::item("Open", CMD_STACK_APP_OPEN),
+            MenuItem::item("Move to Dock", CMD_STACK_APP_MOVE),
+            MenuItem::item("Remove from Stack", CMD_STACK_APP_REMOVE).danger(),
+        ];
+        self.menu_stack_app = Some((self.stack_view.pin, id));
+        self.menu_ctx = None;
+        self.menu_open = true;
+        let mut p = POINT::default();
+        let _ = get_cursor_pos(&mut p);
+        if let Err(e) = self.menu.show(&self.compositor, &self.gfx, &self.backdrop, items, p, false, self.scale, self.monitor) {
+            trace!("stack app menu failed: {e:?}");
+            self.menu_stack_app = None;
+            self.menu_open = false;
+        }
+    }
+
+    fn is_open_stack(&self, i: usize) -> bool {
+        self.stack_view.open && self.stack_of(&self.items[i].key).is_some_and(|(pin, _, _)| pin == self.stack_view.pin)
+    }
+
+    /// Dismissing a stack saves its inline rename and rechecks the dock's auto-hide state.
+    fn dismiss_stack(&mut self) {
+        if !self.stack_view.open {
+            return;
+        }
+        let ev = self.stack_view.commit_rename(&self.compositor, &self.gfx);
+        self.stack_view.hide();
+        self.stack_event(ev);
+        unsafe { let _ = PostMessageW(Some(self.hwnd), WM_APP_RESYNC_HOVER, WPARAM(0), LPARAM(0)); }
+    }
+
     fn open_stack(&mut self, i: usize) {
         let it = self.items[i].clone();
+        self.dismiss_stack();
         let Some((pin, name, ids)) = self.stack_of(&it.key) else { return };
         self.hide_preview();
         let _ = self.show_label(None);
@@ -2791,6 +2907,8 @@ impl Dock {
         let (c, gfx, bd) = (self.compositor.clone(), &self.gfx, self.backdrop.clone());
         if let Err(e) = self.stack_view.show(&c, gfx, &bd, pin, &name, &list, self.monitor.left + cx as i32, bottom, self.scale, self.monitor) {
             trace!("stack failed: {e:?}");
+        } else if let Err(e) = self.stack_view.watch_outside_clicks() {
+            trace!("stack outside-click hook unavailable: {e:?}");
         }
     }
 
@@ -2801,7 +2919,7 @@ impl Dock {
         match ev {
             None => {}
             Some(StackEvent::Open(id)) => {
-                self.stack_view.hide();
+                self.dismiss_stack();
                 self.open_app(&id);
             }
             Some(StackEvent::Reorder(order)) => {
@@ -2942,6 +3060,11 @@ impl Dock {
         };
         if let Err(e) = r {
             trace!("launchpad render failed: {e:?}");
+        } else if testctl() && tracing() && which != "live" {
+            trace!("launchpad targets");
+            for (act, x, y) in self.launchpad.test_targets() {
+                trace!("launchpad target: {act:?} ({x}, {y})");
+            }
         }
     }
 
@@ -3019,7 +3142,7 @@ impl Dock {
 
     fn open_launchpad(&mut self) {
         self.hide_preview();
-        self.stack_view.hide();
+        self.dismiss_stack();
         let _ = self.show_label(None);
         if self.tucked {
             self.set_tucked(false);
@@ -3099,6 +3222,9 @@ impl Dock {
         self.launchpad.hide();
         self.launchpad.wifi_open = false;
         self.lp_drag = None;
+        self.lp_click = None;
+        self.files_gen += 1;
+        self.files.clear();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), T_LP_TICK);
             let _ = KillTimer(Some(self.hwnd), T_FILES);
@@ -3112,6 +3238,7 @@ impl Dock {
     }
 
     fn lp_query_changed(&mut self) {
+        self.files_gen += 1;
         self.files.clear();
         self.lp_render("all");
         unsafe {
@@ -3191,6 +3318,8 @@ impl Dock {
                 self.lp_render("all");
             }
             Act::OpenSettings => {
+                self.launchpad.gallery = None;
+                self.launchpad.form = None;
                 self.launchpad.settings = Some(0);
                 self.lp_render("all");
             }
@@ -3199,6 +3328,8 @@ impl Dock {
                 self.lp_render("all");
             }
             Act::Section(k) => {
+                self.launchpad.gallery = None;
+                self.launchpad.form = None;
                 self.launchpad.query.clear();
                 self.launchpad.settings = Some(k);
                 self.lp_render("all");
@@ -3285,6 +3416,10 @@ impl Dock {
             }
             Act::Slider(_) | Act::Search | Act::Card(_) | Act::GalleryItem(_) => {}
             Act::Widget(_, a, frac) => self.widget_act(a, frac),
+            Act::WidgetColumn(ci) => {
+                self.launchpad.select_widget_column(ci);
+                self.lp_render("right");
+            }
             Act::AddWidgets => {
                 self.launchpad.query.clear();
                 self.launchpad.settings = None;
@@ -3857,7 +3992,7 @@ impl Dock {
 
     fn start_drag(&mut self, i: usize) {
         self.hide_preview();
-        self.stack_view.hide();
+        self.dismiss_stack();
         trace!("drag start: item {i} {}", self.items[i].key);
         let width = self.geo.width[i];
         self.drag = Some(Drag { index: i, insert: None, removing: false, width, merge: None, merge_ready: false, ext: None, ext_widget: None });
@@ -3991,38 +4126,45 @@ impl Dock {
         let pinned = !external && self.items[i].pinned;
         let removing = pinned && y < self.geo.y0 - 90.0 * self.scale;
         let is_app = if external { d.ext_widget.is_none() } else { self.items[i].kind == Kind::App };
+        let over_dock = y > self.geo.y0 - 70.0 * self.scale
+            && y < self.geo.win_h + 12.0 * self.scale
+            && x >= self.geo.x0 - 32.0 * self.scale
+            && x < self.geo.x0 + self.geo.shelf_w + 32.0 * self.scale;
         // Holding an app over the middle of another pinned app or a stack makes/extends a stack.
-        if is_app && !removing && y > self.geo.y0 - 20.0 * self.scale {
+        let over = if is_app && over_dock && y > self.geo.y0 - 20.0 * self.scale {
             let boundary = self.pinned_boundary();
-            let over = (1..boundary).find(|&j| {
+            (1..boundary).find(|&j| {
                 j != i
                     && matches!(self.items[j].kind, Kind::App | Kind::Stack)
+                    && !d.ext.as_ref().is_some_and(|id| id.eq_ignore_ascii_case(&self.items[j].key))
                     && (x - self.geo.center_abs(j)).abs() < self.geo.b * 0.28
-            });
-            let current = d.merge;
-            if over != current {
-                if let Some(t) = current {
-                    if let Some(Some(tile)) = self.tiles.get(t) {
-                        if let Ok(o) = tile.cast::<CompositionObject>() {
-                            let _ = crate::ui::animate_v3(&self.compositor, &o, "Scale", crate::ui::v3(1.0, 1.0, 1.0), 150);
-                        }
-                    }
-                }
-                if let Some(dm) = self.drag.as_mut() {
-                    dm.merge = over;
-                    dm.merge_ready = false;
-                }
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), T_MERGE);
-                    if let Some(t) = over {
-                        let wait = if self.items[t].kind == Kind::Stack { 150 } else { 500 };
-                        SetTimer(Some(self.hwnd), T_MERGE, wait, None);
+            })
+        } else {
+            None
+        };
+        let current = d.merge;
+        if over != current {
+            if let Some(t) = current {
+                if let Some(Some(tile)) = self.tiles.get(t) {
+                    if let Ok(o) = tile.cast::<CompositionObject>() {
+                        let _ = crate::ui::animate_v3(&self.compositor, &o, "Scale", crate::ui::v3(1.0, 1.0, 1.0), 150);
                     }
                 }
             }
-            if over.is_some() {
-                return; // hold position while deciding whether to stack
+            if let Some(dm) = self.drag.as_mut() {
+                dm.merge = over;
+                dm.merge_ready = false;
             }
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), T_MERGE);
+                if let Some(t) = over {
+                    let wait = if self.items[t].kind == Kind::Stack { 150 } else { 500 };
+                    SetTimer(Some(self.hwnd), T_MERGE, wait, None);
+                }
+            }
+        }
+        if over.is_some() {
+            return; // hold position while deciding whether to stack
         }
         let Some(d) = &self.drag else { return };
         // Where would it land? Before the first pinned slot whose centre is right of the pointer.
@@ -4038,7 +4180,6 @@ impl Dock {
         }
         // Landing back where it started means "no change"; an external icon only lands
         // when the pointer is down at the dock.
-        let over_dock = y > self.geo.y0 - 70.0 * self.scale && y < self.geo.win_h + 40.0 * self.scale;
         let insert = if removing || (pinned && (k == i || k == i + 1)) || (external && !over_dock) { None } else { Some(k) };
         let (old_insert, old_removing) = (d.insert, d.removing);
         if insert == old_insert && removing == old_removing {
@@ -4086,9 +4227,10 @@ impl Dock {
     fn end_drag(&mut self, commit: bool) {
         let Some(d) = self.drag.take() else { return };
         if let Some(id) = d.ext.clone() {
-            self.end_external_drag(d, &id, commit);
+            self.end_external_drag(d, &id, commit, None);
             return;
         }
+        unsafe { let _ = KillTimer(Some(self.hwnd), T_MERGE); }
         let i = d.index;
         let it = self.items[i].clone();
         trace!("drag end: commit={commit} insert={:?} removing={}", d.insert, d.removing);
@@ -4161,12 +4303,13 @@ impl Dock {
         self.update_indicators();
     }
 
-    fn end_external_drag(&mut self, d: Drag, id: &str, commit: bool) {
+    fn end_external_drag(&mut self, d: Drag, id: &str, commit: bool, widget_source: Option<(usize, usize, &str)>) {
         trace!("external drag end: commit={commit} insert={:?} merge_ready={}", d.insert, d.merge_ready);
         // The drag set `hovering` without asking Windows for a leave notice, so the dock
         // would never hear the pointer go and never auto-hide. Re-check once the mouse
         // capture is released (a posted message runs after the button-up handling).
         unsafe {
+            let _ = KillTimer(Some(self.hwnd), T_MERGE);
             let _ = PostMessageW(Some(self.hwnd), WM_APP_RESYNC_HOVER, WPARAM(0), LPARAM(0));
         }
         if let Some(t) = d.merge {
@@ -4176,10 +4319,8 @@ impl Dock {
                 }
             }
         }
-        let already = self.cfg.pins.iter().any(|p| p.app() == Some(id));
-        if commit && d.merge_ready && d.merge.is_some() {
+        if let Some(t) = d.merge.filter(|&t| commit && d.merge_ready && !self.items[t].key.eq_ignore_ascii_case(id)) {
             self.hide_ghost(true);
-            let t = d.merge.unwrap();
             let target = self.pin_of(t);
             let order: Vec<Pin> = self
                 .pinned_order()
@@ -4211,11 +4352,17 @@ impl Dock {
                 let pos = without.iter().filter(|(j, _)| *j < k).count();
                 let mut order: Vec<Pin> = without.into_iter().map(|(_, p)| p).collect();
                 order.insert(pos.min(order.len()), d.ext_widget.clone().unwrap_or_else(|| Pin::Id(id.to_string())));
-                self.apply_pin_order(order);
+                self.apply_pin_order_with(order, |cfg| {
+                    if let Some((column, index, id)) = widget_source {
+                        let widgets = if column == 0 { &mut cfg.launchpad_widgets } else { &mut cfg.right_widgets };
+                        if widgets.get(index).is_some_and(|w| w.id() == id) {
+                            widgets.remove(index);
+                        }
+                    }
+                });
                 return;
             }
         }
-        let _ = already;
         self.hide_ghost(true);
         if let Some(n) = d.insert {
             self.set_slot_value(n, "Gap", 0.0);
@@ -4226,7 +4373,11 @@ impl Dock {
     }
 
     /// Save a new pin order (keeping pins that aren't currently shown, e.g. icon failed).
-    fn apply_pin_order(&mut self, mut order: Vec<Pin>) {
+    fn apply_pin_order(&mut self, order: Vec<Pin>) {
+        self.apply_pin_order_with(order, |_| {});
+    }
+
+    fn apply_pin_order_with(&mut self, mut order: Vec<Pin>, update: impl FnOnce(&mut Config)) {
         // Keep pinned apps that aren't shown right now (e.g. their icon failed to load).
         let shown: Vec<Pin> = order.clone();
         for p in &self.cfg.pins {
@@ -4236,7 +4387,10 @@ impl Dock {
                 }
             }
         }
-        self.save_and_apply(|c| c.pins = order);
+        self.save_and_apply(|c| {
+            c.pins = order;
+            update(c);
+        });
     }
 
     // ---------------------------------------------------------------- settings & system
@@ -4502,6 +4656,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             let (x, y) = lparam_xy(lp);
             with_dock(|d| {
                 d.pressed = d.geo.hit(x, y, 1.0);
+                if !d.pressed.is_some_and(|i| d.is_open_stack(i)) {
+                    d.dismiss_stack();
+                }
                 d.press = d.pressed.map(|i| (i, x, y));
             });
             unsafe {
@@ -4514,12 +4671,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             with_dock(|d| {
                 d.press = None;
                 if d.drag.is_some() {
+                    d.drag_move(x, y);
                     d.end_drag(true);
                 } else {
                     let hit = d.geo.hit(x, y, 1.0);
                     if hit.is_some() && hit == d.pressed {
                         d.ptr_xy = (x, y);
-                        d.on_click(hit.unwrap());
+                        const MK_SHIFT: usize = 0x0004; // modifier flag in mouse-message wParam
+                        d.on_click(hit.unwrap(), wp.0 & MK_SHIFT != 0);
                     }
                 }
                 d.pressed = None;
@@ -4541,6 +4700,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_RBUTTONUP => {
             let (x, y) = lparam_xy(lp);
             with_dock(|d| d.context_menu(x, y, None));
+            return LRESULT(0);
+        }
+        WM_MBUTTONUP => {
+            let (x, y) = lparam_xy(lp);
+            with_dock(|d| {
+                if let Some(i) = d.geo.hit(x, y, if d.hovering { 1.0 } else { 0.0 }).filter(|&i| d.items[i].kind == Kind::App) {
+                    d.dismiss_stack();
+                    d.on_click(i, true);
+                }
+            });
             return LRESULT(0);
         }
         WM_APP_RESCAN => {
@@ -4629,7 +4798,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 },
                 T_FILES => unsafe {
                     let _ = KillTimer(Some(hwnd), T_FILES);
-                    d.files_gen += 1;
                     d.services.send(Req::Files(d.files_gen, d.launchpad.query.trim().to_string()));
                 },
                 T_LP_TICK => {
@@ -4743,6 +4911,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     let _ = KillTimer(Some(hwnd), T_CONFIG);
                     if let Some(c) = Config::load() {
                         if c != d.cfg {
+                            // Menus and stacks refer to saved positions. An edit from
+                            // another display or settings file can change their target.
+                            if c.pins != d.cfg.pins || c.launchpad_widgets != d.cfg.launchpad_widgets || c.right_widgets != d.cfg.right_widgets {
+                                if d.menu.open {
+                                    d.menu.hide(false);
+                                    d.menu_closed();
+                                }
+                                if c.pins != d.cfg.pins && d.stack_view.open {
+                                    d.stack_view.hide();
+                                    d.resync_hover();
+                                }
+                            }
                             d.apply_config(c);
                         }
                     }
@@ -4771,7 +4951,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             with_dock(|d| {
-                let (m, dpi) = this_display(&d.opts);
+                let Some((m, dpi)) = this_display(&d.opts) else {
+                    unsafe { let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); }
+                    return;
+                };
                 d.monitor = m;
                 d.scale = if msg == WM_DPICHANGED { (wp.0 & 0xFFFF) as f32 / 96.0 } else { dpi as f32 / 96.0 };
                 d.brushes.clear();
@@ -4813,7 +4996,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     if tc != 0 && msg == tc {
         // Explorer restarted: its new taskbar needs hiding and our AppBar re-registering.
         with_dock(|d| {
-            d.taskbar_hidden = false;
+            if d.taskbar_hidden {
+                // Keep the first takeover's preference and watchdog.
+                let _ = taskbar::take_over();
+            }
             d.appbar = false;
             d.apply_system();
         });
@@ -4923,13 +5109,12 @@ extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
 }
 
 /// The display this dock lives on (primary, or the helper's display) and its DPI.
-fn this_display(opts: &Options) -> (RECT, u32) {
+fn this_display(opts: &Options) -> Option<(RECT, u32)> {
     let all = crate::displays::all();
-    let d = opts.monitor.and_then(|i| all.get(i).copied()).or_else(|| all.first().copied());
-    match d {
-        Some(d) => (d.rect, d.dpi),
-        None => (primary_monitor(), 96),
+    if let Some(i) = opts.monitor {
+        return all.get(i).map(|d| (d.rect, d.dpi));
     }
+    Some(all.first().map(|d| (d.rect, d.dpi)).unwrap_or_else(|| (primary_monitor(), 96)))
 }
 
 fn primary_monitor() -> RECT {
@@ -4995,7 +5180,10 @@ pub fn run(opts: Options, started: Instant) -> Result<()> {
         SetWindowRgn(hwnd, Some(CreateRectRgn(0, 0, 0, 0)), false);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
-        let (monitor, dpi) = this_display(&opts);
+        let Some((monitor, dpi)) = this_display(&opts) else {
+            let _ = DestroyWindow(hwnd);
+            return Ok(());
+        };
         let scale = dpi as f32 / 96.0;
         let compositor = Compositor::new()?;
         let target = compositor.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, true)?;
@@ -5063,6 +5251,7 @@ pub fn run(opts: Options, started: Instant) -> Result<()> {
             preview_pending: None,
             stack_view,
             menu_stack: None,
+            menu_stack_app: None,
             launchpad,
             services: Services::start(hwnd),
             lp_apps: Vec::new(),
@@ -5076,6 +5265,7 @@ pub fn run(opts: Options, started: Instant) -> Result<()> {
             user_name: user_name(),
             lp_drag: None,
             lp_press: None,
+            lp_click: None,
             lp_menu_app: None,
             drop_target: None,
             file_drag: None,

@@ -361,6 +361,7 @@ impl Dock {
                     c.launchpad_widgets.push(WRef::Id(id.to_string()));
                 }
             });
+            self.launchpad.select_widget_column(0);
         }
         if self.launchpad.open {
             self.lp_render("all");
@@ -467,7 +468,7 @@ impl Dock {
         } else if in_dock {
             if let Some(d) = self.drag.take() {
                 let id = d.ext.clone().unwrap_or_default();
-                self.end_external_drag(d, &id, false);
+                self.end_external_drag(d, &id, false, None);
             }
         }
     }
@@ -548,16 +549,11 @@ impl Dock {
         if dock_drop && zone == Zone::Dock {
             if let Some(d) = self.drag.take() {
                 let id = d.ext.clone().unwrap_or_default();
-                self.end_external_drag(d, &id, true);
-            }
-            // Moved out of a column: it now lives in the dock.
-            if let DragSrc::Col((ci, i)) = src {
-                self.save_and_apply(|c| {
-                    let col = Self::column_mut(c, ci);
-                    if i < col.len() {
-                        col.remove(i);
-                    }
-                });
+                let source = match src {
+                    DragSrc::Col((ci, i)) => Some((ci, i, def.id)),
+                    DragSrc::Gallery(_) => None,
+                };
+                self.end_external_drag(d, &id, true, source);
             }
         } else if let Zone::Column(ci, k) = zone {
             let entry = WRef::new(def.id, size);
@@ -579,7 +575,7 @@ impl Dock {
         } else if dock_drop {
             if let Some(d) = self.drag.take() {
                 let id = d.ext.clone().unwrap_or_default();
-                self.end_external_drag(d, &id, false);
+                self.end_external_drag(d, &id, false, None);
             }
         }
         if self.launchpad.open {
@@ -818,6 +814,7 @@ impl Dock {
                             Self::column_mut(cfg, 1 - ci).push(w);
                         }
                     });
+                    self.launchpad.select_widget_column(1 - ci);
                     self.lp_render("all");
                 }
             }
@@ -838,8 +835,13 @@ impl Dock {
                 }
             }
             CMD_LPW_TO_DOCK => {
-                if let Some(d) = lp_def {
-                    self.add_widget(d.id, true);
+                if let Some((ci, i)) = lp {
+                    if let Some(w) = self.column(ci).get(i) {
+                        let size = w.size();
+                        let widget = w.id().to_string();
+                        self.save_and_apply(|c| c.pins.push(Pin::Widget { widget, size: Some(size) }));
+                        self.lp_render("all");
+                    }
                 }
             }
             CMD_LPW_CONNECT => {

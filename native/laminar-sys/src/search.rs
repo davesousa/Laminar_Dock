@@ -44,6 +44,10 @@ fn find(hay: &[char], needle: &[char], from: usize) -> Option<usize> {
 /// Scores `text` against `query`; `None` when the query's characters do not all appear
 /// in order. An empty (or whitespace) query matches everything with score 0.
 pub fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
+    score(query, text, true)
+}
+
+fn score(query: &str, text: &str, allow_subsequence: bool) -> Option<i32> {
     let query = query.trim();
     if query.is_empty() {
         return Some(0);
@@ -95,6 +99,9 @@ pub fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
         return Some(1000 - (p as i32 * 5 + len_diff).min(499));
     }
     // 4. Subsequence (whitespace in the query is ignored).
+    if !allow_subsequence {
+        return None;
+    }
     let qs: Vec<char> = q.iter().copied().filter(|c| !c.is_whitespace()).collect();
     subsequence(&qs, &t, &starts).map(|raw| raw.clamp(1, 500))
 }
@@ -105,6 +112,11 @@ fn subsequence(q: &[char], t: &[char], starts: &[bool]) -> Option<i32> {
     const NEG: i32 = i32::MIN / 4;
     let (m, n) = (q.len(), t.len());
     if m == 0 || m > n {
+        return None;
+    }
+    // Reject impossible matches before allocating and scoring the DP rows.
+    let mut remaining = t.iter();
+    if !q.iter().all(|c| remaining.any(|other| other == c)) {
         return None;
     }
     let base = |j: usize| 10 + if starts[j] { 12 } else { 0 };
@@ -167,7 +179,7 @@ pub fn score_named(query: &str, name: &str, keywords: &[String]) -> Option<i32> 
     if q.is_empty() {
         return None;
     }
-    let named = |n: &str| fuzzy_score(&q, n).filter(|&s| s > 500).map(|s| s + if whole_word(&q, n) { 1500 } else { 0 });
+    let named = |n: &str| score(&q, n, false).map(|s| s + if whole_word(&q, n) { 1500 } else { 0 });
     let mut best = named(name);
     // "wifi" finds "Wi-Fi settings", "email" finds "E-mail".
     if name.contains('-') && !q.contains('-') {
@@ -177,7 +189,7 @@ pub fn score_named(query: &str, name: &str, keywords: &[String]) -> Option<i32> 
         let s = if *kw == q {
             Some(3400)
         } else {
-            fuzzy_score(&q, kw).filter(|&s| s > 1000).map(|s| s - 300 + if whole_word(&q, kw) { 600 } else { 0 })
+            score(&q, kw, false).filter(|&s| s > 1000).map(|s| s - 300 + if whole_word(&q, kw) { 600 } else { 0 })
         };
         best = best.max(s);
     }

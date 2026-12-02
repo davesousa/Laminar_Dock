@@ -2,8 +2,9 @@
 //! radios, stats, weather, icon extraction). The UI thread never blocks: it sends a
 //! request, and the worker posts `WM_APP_SVC` to the dock when a reply is ready.
 
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use laminar_sys::apps::AppEntry;
 use laminar_sys::files::FileHit;
@@ -80,7 +81,14 @@ pub enum Reply {
 
 pub struct Services {
     tx: Sender<Req>,
+    wifi_tx: Sender<WifiReq>,
     replies: Arc<Mutex<Vec<Reply>>>,
+}
+
+enum WifiReq {
+    Set(bool),
+    List,
+    Connect(String),
 }
 
 impl Services {
@@ -88,22 +96,111 @@ impl Services {
         // Windows' settings index for search: built (or read from its cache) in the background.
         laminar_sys::settings_index::warm();
         let (tx, rx) = channel::<Req>();
+        let (wifi_tx, wifi_rx) = channel::<WifiReq>();
         let replies = Arc::new(Mutex::new(Vec::new()));
-        let out = replies.clone();
         let hwnd = notify.0 as isize;
+        let out = replies.clone();
         std::thread::Builder::new()
             .name("laminar-services".into())
             .spawn(move || worker(rx, out, hwnd))
             .ok();
-        Self { tx, replies }
+        let out = replies.clone();
+        let control_tx = tx.clone();
+        std::thread::Builder::new()
+            .name("laminar-wifi".into())
+            .spawn(move || wifi_worker(wifi_rx, out, hwnd, control_tx))
+            .ok();
+        Self { tx, wifi_tx, replies }
     }
 
     pub fn send(&self, r: Req) {
-        let _ = self.tx.send(r);
+        let wifi = match r {
+            Req::SetWifi(on) => WifiReq::Set(on),
+            Req::WifiList => WifiReq::List,
+            Req::WifiConnect(ssid) => WifiReq::Connect(ssid),
+            r => {
+                let _ = self.tx.send(r);
+                return;
+            }
+        };
+        let _ = self.wifi_tx.send(wifi);
     }
 
     pub fn take(&self) -> Vec<Reply> {
         std::mem::take(&mut *self.replies.lock().unwrap())
+    }
+}
+
+fn post_reply(out: &Mutex<Vec<Reply>>, hwnd: isize, reply: Reply) {
+    out.lock().unwrap().push(reply);
+    unsafe {
+        let _ = PostMessageW(Some(HWND(hwnd as _)), WM_APP_SVC, WPARAM(0), LPARAM(0));
+    }
+}
+
+const WIFI_SCAN_DELAY: Duration = Duration::from_millis(2500);
+const WIFI_JOIN_DELAY: Duration = Duration::from_millis(1500);
+
+struct WifiRefresh {
+    at: Instant,
+    joining: Option<(String, u8)>,
+}
+
+fn wifi_worker(rx: Receiver<WifiReq>, out: Arc<Mutex<Vec<Reply>>>, hwnd: isize, control_tx: Sender<Req>) {
+    laminar_sys::com_init_sta();
+    let list = || post_reply(&out, hwnd, Reply::Wifi(laminar_sys::radios::wifi_networks_checked()));
+    let mut refresh: Option<WifiRefresh> = None;
+    loop {
+        let request = if let Some(pending) = refresh.as_mut() {
+            let delay = pending.at.saturating_duration_since(Instant::now());
+            let result = if delay.is_zero() { Err(RecvTimeoutError::Timeout) } else { rx.recv_timeout(delay) };
+            match result {
+                Ok(request) => request,
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    list();
+                    if let Some((_, checks)) = pending.joining.as_mut() {
+                        *checks -= 1;
+                        if *checks > 0 {
+                            pending.at = Instant::now() + WIFI_JOIN_DELAY;
+                            continue;
+                        }
+                        let _ = control_tx.send(Req::Control);
+                    }
+                    refresh = None;
+                    continue;
+                }
+            }
+        } else {
+            let Ok(request) = rx.recv() else { break };
+            request
+        };
+        match request {
+            WifiReq::Set(on) => {
+                refresh = None;
+                laminar_sys::radios::set_wifi(on);
+                let _ = control_tx.send(Req::Control);
+            }
+            // A scan or a join already has a list refresh scheduled.
+            WifiReq::List if refresh.is_some() => {}
+            WifiReq::List => {
+                list();
+                laminar_sys::radios::wifi_scan();
+                refresh = Some(WifiRefresh { at: Instant::now() + WIFI_SCAN_DELAY, joining: None });
+            }
+            WifiReq::Connect(ssid)
+                if refresh.as_ref().and_then(|p| p.joining.as_ref()).is_some_and(|(pending, _)| pending == &ssid) => {}
+            WifiReq::Connect(ssid) => match laminar_sys::radios::wifi_connect(&ssid) {
+                Ok(()) => {
+                    refresh = Some(WifiRefresh { at: Instant::now() + WIFI_JOIN_DELAY, joining: Some((ssid, 3)) });
+                }
+                Err(e) => {
+                    // New or password-protected network: Windows' own list asks for the password.
+                    eprintln!("wifi connect {ssid}: {e}; opening the Windows network list");
+                    crate::apps::launch("ms-availablenetworks:");
+                }
+            },
+        }
     }
 }
 
@@ -120,14 +217,10 @@ fn control_state() -> ControlState {
 
 fn worker(rx: Receiver<Req>, out: Arc<Mutex<Vec<Reply>>>, hwnd: isize) {
     laminar_sys::com_init_sta();
+    laminar_sys::worldtime::warm();
     let wic: Option<IWICImagingFactory> = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok() };
     let mut sampler = Sampler::new();
-    let post = |r: Reply| {
-        out.lock().unwrap().push(r);
-        unsafe {
-            let _ = PostMessageW(Some(HWND(hwnd as _)), WM_APP_SVC, WPARAM(0), LPARAM(0));
-        }
-    };
+    let post = |r| post_reply(&out, hwnd, r);
     while let Ok(first) = rx.recv() {
         // Coalesce: for searches only the newest query matters.
         let mut batch = vec![first];
@@ -153,31 +246,7 @@ fn worker(rx: Receiver<Req>, out: Arc<Mutex<Vec<Reply>>>, hwnd: isize) {
                     laminar_sys::audio::set_muted(m);
                     post(Reply::Control(control_state()));
                 }
-                Req::SetWifi(on) => {
-                    laminar_sys::radios::set_wifi(on);
-                    post(Reply::Control(control_state()));
-                }
-                Req::WifiList => {
-                    post(Reply::Wifi(laminar_sys::radios::wifi_networks_checked()));
-                    laminar_sys::radios::wifi_scan();
-                    std::thread::sleep(std::time::Duration::from_millis(2500));
-                    post(Reply::Wifi(laminar_sys::radios::wifi_networks_checked()));
-                }
-                Req::WifiConnect(ssid) => match laminar_sys::radios::wifi_connect(&ssid) {
-                    Ok(()) => {
-                        // Give Windows a moment to associate, then refresh the list and the tile.
-                        for _ in 0..3 {
-                            std::thread::sleep(std::time::Duration::from_millis(1500));
-                            post(Reply::Wifi(laminar_sys::radios::wifi_networks_checked()));
-                        }
-                        post(Reply::Control(control_state()));
-                    }
-                    Err(e) => {
-                        // New or password-protected network: Windows' own list asks for the password.
-                        eprintln!("wifi connect {ssid}: {e}; opening the Windows network list");
-                        crate::apps::launch("ms-availablenetworks:");
-                    }
-                },
+                Req::SetWifi(_) | Req::WifiList | Req::WifiConnect(_) => unreachable!("Wi-Fi requests use their own worker"),
                 Req::SetBluetooth(on) => {
                     laminar_sys::radios::set_bluetooth(on);
                     post(Reply::Control(control_state()));
@@ -208,11 +277,7 @@ fn worker(rx: Receiver<Req>, out: Arc<Mutex<Vec<Reply>>>, hwnd: isize) {
                     let out = out.clone();
                     std::thread::spawn(move || {
                         laminar_sys::com_init_sta();
-                        let s = laminar_sys::update::status();
-                        out.lock().unwrap().push(Reply::Update(s));
-                        unsafe {
-                            let _ = PostMessageW(Some(HWND(hwnd as _)), WM_APP_SVC, WPARAM(0), LPARAM(0));
-                        }
+                        post_reply(&out, hwnd, Reply::Update(laminar_sys::update::status()));
                     });
                 }
                 Req::Icons(dir, ids) => {
@@ -230,5 +295,26 @@ fn worker(rx: Receiver<Req>, out: Arc<Mutex<Vec<Reply>>>, hwnd: isize) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wifi_work_does_not_share_the_controls_queue() {
+        let (tx, rx) = channel();
+        let (wifi_tx, wifi_rx) = channel();
+        let services = Services { tx, wifi_tx, replies: Default::default() };
+        services.send(Req::SetWifi(true));
+        services.send(Req::WifiList);
+        services.send(Req::WifiConnect("test network".into()));
+        services.send(Req::SetVolume(0.5));
+        assert!(matches!(rx.try_recv(), Ok(Req::SetVolume(0.5))));
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(wifi_rx.try_recv(), Ok(WifiReq::Set(true))));
+        assert!(matches!(wifi_rx.try_recv(), Ok(WifiReq::List)));
+        assert!(matches!(wifi_rx.try_recv(), Ok(WifiReq::Connect(ssid)) if ssid == "test network"));
     }
 }
